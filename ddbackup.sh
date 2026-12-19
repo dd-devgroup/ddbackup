@@ -437,8 +437,39 @@ install_script() {
   chmod 755 "$TMP"; mv -fT "$TMP" "$SELF"; TMP=
   printf 'Установлено: %s\n' "$SELF"
 }
+remnawave() {
+  local dir=/opt/rw-backup-restore rev=68cb909eb74da1c98f0a74578ea48724441a58b2
+  local sha=c0e5cae5a660f7b61829358ea4fbfe069d9efa0661699f316b487343c16282d4
+  local script=$dir/backup-restore.sh
+  case ${1:-menu} in
+    menu) set -- ;;
+    backup|restore|update|remove) [[ $# == 1 ]] || die 'Лишние аргументы rw' ;;
+    *) die 'rw [backup|restore|update|remove]' ;;
+  esac
+  if [[ ! -f $script ]]; then
+    [[ $# == 0 && -t 0 ]] || die 'Сначала настройте Remnawave: ddbackup rw'
+    title 'Remnawave Backup & Restore'
+    printf '%s\n' 'Отдельные архивы, ключи и расписание. Настройки ddbackup не переносятся.' 'Оригинальный скрипт distillium будет запущен от root и может установить зависимости.'
+    yesno 'Установить rw-backup 4.5.2 из GitHub?' || return 0
+    require curl sha256sum
+    [[ ! -L $dir ]] || die 'Каталог установки не должен быть ссылкой'
+    mkdir -p "$dir"
+    [[ $(stat -c %u "$dir") == 0 && -z $(find "$dir" -maxdepth 0 -perm /022 -print) ]] || die 'Проверьте владельца и права каталога rw-backup'
+    TMP=$(mktemp "$dir/.install.XXXXXXXX")
+    curl -q -fsS --proto '=https' -m 60 "https://raw.githubusercontent.com/distillium/remnawave-backup-restore/$rev/backup-restore.sh" -o "$TMP"
+    printf '%s  %s\n' "$sha" "$TMP" | sha256sum -c - || die 'Неверная контрольная сумма rw-backup'
+    bash -n "$TMP"
+    chmod 700 "$TMP"
+    ln -T "$TMP" "$script"
+    rm -f "$TMP"; TMP=
+  fi
+  [[ ! -L $dir && ! -L $script && $(stat -c %u "$dir" "$script") == $'0\n0' ]] || die 'Небезопасный путь rw-backup'
+  [[ -z $(find "$dir" "$script" -maxdepth 0 -perm /022 -print) ]] || die 'Небезопасные права rw-backup'
+  exec bash "$script" "$@"
+}
 usage() {
   title 'Справка'
+  printf '%s\n' '  ddbackup rw                      Remnawave: панель, PostgreSQL, магазин, S3' '  ddbackup rw backup|restore|update|remove' '  ddbackup backup | restore         операции Remnawave'
   printf '%s\n' '  ddbackup                         интерактивная панель' '  ddbackup setup | edit | status | logs | test' '  ddbackup run [--no-send]         отправить или оставить локально' '  ddbackup timer install|remove|status' '  ddbackup decrypt файл.enc[.part0000] [ключ] [выход.tar.gz]' '  ddbackup install | update | uninstall'
 }
 leave_screen() {
@@ -487,8 +518,8 @@ draw_menu() {
   h=$((rows-y-1))
   if (( pos >= h )); then start=$((pos-h+1)); fi
   for ((i=start; i<${#labels[@]} && i<start+h; i++)); do
-    if (( h>=15 && (i==3 || i==9 || i==11) )); then ((++y)); fi
-    case $i in 0|1|2) style=$GREEN ;; 9) style=${GREEN:+$'\e[33m'} ;; 10) style=$RED ;; *) style= ;; esac
+    if (( h>=16 && (i==4 || i==10 || i==12) )); then ((++y)); fi
+    case $i in 0|1|2|3) style=$GREEN ;; 10) style=${GREEN:+$'\e[33m'} ;; 11) style=$RED ;; *) style= ;; esac
     if (( i == pos )); then cell "$y" 3 '▸' 1 "$GREEN"; style=${GREEN:+$'\e[1;97;42m'}; fi
     text=" ${keys:i:1}. ${labels[i]} "; len=${#text}
     (( len <= w-2 )) || len=$((w-2))
@@ -500,10 +531,9 @@ draw_menu() {
 menu() {
   [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]] || { usage; return; }
   local c f k out action args seq pos=0 dirty=1 server active last config stamp
-  local keys=123456789ux0 disk encryption route choice
-  local labels=('Отправить в Telegram' 'Сохранить локально' 'Расшифровать архив' 'Что копировать' 'Проверить Telegram' 'Расписание' 'Настройки' 'Статус' 'Журнал' 'Обновить скрипт' 'Удалить ddbackup' 'Выход')
+  local keys=r123456789ux0 disk encryption route choice
+  local labels=('Remnawave: бэкап и восстановление' 'Отправить в Telegram' 'Сохранить локально' 'Расшифровать архив' 'Что копировать' 'Проверить Telegram' 'Расписание' 'Настройки' 'Статус' 'Журнал' 'Обновить скрипт' 'Удалить ddbackup' 'Выход')
   server=$(hostname)
-  [[ -f $CONF ]] || pos=6
   trap 'leave_screen; cleanup' EXIT
   trap 'dirty=1' WINCH
   printf '\033[?1049h'
@@ -534,7 +564,7 @@ menu() {
         j) pos=$(( (pos+1)%${#labels[@]} )); continue ;;
         '') c=${keys:pos:1} ;;
         q|0) return 0 ;;
-        [1-9ux]) seq=${keys%%"$c"*}; pos=${#seq} ;;
+        [1-9uxr]) seq=${keys%%"$c"*}; pos=${#seq} ;;
         *) continue ;;
       esac
       break
@@ -542,6 +572,7 @@ menu() {
     printf '\033[H\033[2J\033[?25h'
     title "${labels[pos]}"
     case $c in
+      r) args=(rw) ;;
       1) args=(run) ;; 2) args=(run --no-send) ;; 7) args=(setup) ;; 4) args=(edit) ;; 5) args=(test) ;;
       6) pick 'Расписание' 1234 0 "$active" 'Изменить настройки' 'Включить таймер' 'Выключить таймер' 'Состояние таймера'
          case $choice in 1) args=(setup);; 2) args=(timer install);; 3) args=(timer remove);; 4) args=(timer status);; *) continue;; esac ;;
@@ -571,6 +602,8 @@ esac
 root
 case ${1:-menu} in
   menu) menu ;;
+  rw) shift; remnawave "$@" ;;
+  backup|restore) remnawave "$@" ;;
   setup) setup ;;
   run) shift; run "$@" ;;
   status) status ;;
