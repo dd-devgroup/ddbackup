@@ -1,380 +1,338 @@
 #!/usr/bin/env bash
-# ddbackup — бэкап конфигов сервера в Telegram (шифрование, прокси, ротация)
-#
-# Запуск одной командой (ставит себя в /usr/local/bin/ddbackup и открывает меню):
-#   bash <(curl -Ls https://raw.githubusercontent.com/dd-devgroup/ddbackup/main/ddbackup.sh)
-# Потом просто: ddbackup
-# Команды: setup | run [--no-send] | test | status | edit | timer install|remove|status | decrypt <файл> [ключ] [выход] | update | uninstall
+# ddbackup 2.0 | Linux, Bash 4.4+, GNU tar/coreutils, openssl, curl, jq, flock
 set -Eeuo pipefail
-
+umask 077
+unset TAR_OPTIONS
 ETC=${DDB_ETC:-/etc/ddbackup}
-STATE_DIR=${DDB_STATE:-/var/lib/ddbackup}
+DATA=${DDB_STATE:-/var/lib/ddbackup}
 LOG=${DDB_LOG:-/var/log/ddbackup.log}
-CONF=$ETC/ddbackup.conf
-PATHS_FILE=$ETC/paths.list
-EXCL_FILE=$ETC/exclude.list
-STATE=$STATE_DIR/sent.tsv      # epoch \t chat_id \t id1,id2 \t имя
-LAST_OK=$STATE_DIR/last_ok
 LOCK=${DDB_LOCK:-/run/ddbackup.lock}
+CONF=$ETC/ddbackup.conf
+PATHS=$ETC/paths.list
+EXCL=$ETC/exclude.list
+STATE=$DATA/sent.tsv
 SELF=/usr/local/bin/ddbackup
-SCRIPT_URL=${DDB_URL:-https://raw.githubusercontent.com/dd-devgroup/ddbackup/main/ddbackup.sh}
-
+URL=${DDB_URL:-https://raw.githubusercontent.com/dd-devgroup/ddbackup/main/ddbackup.sh}
+UNIT=/etc/systemd/system/ddbackup
+WORK= TMP= CYAN= GREEN= RED= RESET=
+if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
+  CYAN=$'\e[1;36m'; GREEN=$'\e[1;32m'; RED=$'\e[1;31m'; RESET=$'\e[0m'
+fi
+cleanup() {
+  if [[ -n $TMP ]]; then rm -f -- "$TMP"; fi
+  if [[ -n $WORK ]]; then rm -rf -- "$WORK"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+title() { printf '\n%s  DDBACKUP  /  %s%s\n\n' "$CYAN" "$1" "$RESET"; }
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG" >&2; }
-die() { log "ERROR: $*"; exit 1; }
-need_root() { [[ $EUID -eq 0 ]] || die "запускай от root"; }
-
-load_conf() {
-  [[ -f $CONF ]] || die "нет $CONF, сначала: ddbackup setup"
-  # shellcheck disable=SC1090
-  source "$CONF"
-  : "${BOT_TOKEN:?BOT_TOKEN не задан}" "${CHAT_ID:?CHAT_ID не задан}"
-  : "${HOST_LABEL:=$(hostname)}" "${PROXY_MODE:=none}" "${PROXY_URL:=}" "${BACKUP_TIME:=04:00}"
-  : "${RETENTION_DAYS:=7}" "${CHUNK_MB:=45}" "${KEY_FILE:=$ETC/key}" "${THREAD_ID:=}"
-  mkdir -p "$STATE_DIR"
+die() { printf '%sОшибка: %s%s\n' "$RED" "$*" "$RESET" >&2; exit 1; }
+root() { (( EUID == 0 )) || die 'Запустите через sudo'; }
+lock() { exec 9>"$LOCK"; flock -n 9 || die 'Другая операция ещё выполняется'; }
+require() {
+  local x
+  for x; do command -v "$x" >/dev/null || die "Нет $x. Debian/Ubuntu: apt install curl jq openssl tar gzip util-linux coreutils"; done
 }
-
-ask() { # ask VAR "вопрос" "по умолчанию"
-  local __v=$1 __p=$2 __d=${3-} __a=
-  read -r -p "$__p${__d:+ [$__d]}: " __a || true
-  printf -v "$__v" '%s' "${__a:-$__d}"
-}
-
-# ---------- Telegram ----------
-ACTIVE_PROXY=""
-tg() { # tg метод [аргументы curl]; токен не светится в ps
-  local m=$1; shift
-  local px=()
-  [[ -n $ACTIVE_PROXY ]] && px=(--proxy "$ACTIVE_PROXY")
-  curl -sS -m "${CURL_TIMEOUT:-600}" "${px[@]}" \
-    -K <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$BOT_TOKEN" "$m") "$@"
-}
-
-choose_proxy() {
-  ACTIVE_PROXY=""
-  case $PROXY_MODE in
-    none) ;;
-    proxy) ACTIVE_PROXY=$PROXY_URL ;;
-    auto)
-      if ! CURL_TIMEOUT=10 tg getMe >/dev/null 2>&1; then
-        ACTIVE_PROXY=$PROXY_URL
-        log "Telegram напрямую недоступен, иду через прокси $PROXY_URL"
-      fi ;;
-    *) die "неизвестный PROXY_MODE=$PROXY_MODE" ;;
-  esac
-  if [[ $PROXY_MODE != none && -z $ACTIVE_PROXY && $PROXY_MODE == proxy ]]; then die "PROXY_URL пуст"; fi
-}
-
-send_doc() { # send_doc файл подпись -> печатает message_id
-  local f=$1 cap=$2 out
-  local extra=()
-  [[ -n $THREAD_ID ]] && extra+=(-F "message_thread_id=$THREAD_ID")
-  out=$(tg sendDocument -F "chat_id=$CHAT_ID" "${extra[@]}" -F "caption=$cap" -F "document=@$f") || return 1
-  grep -q '"ok":true' <<<"$out" || { log "Telegram ответил: $out"; return 1; }
-  grep -o '"message_id":[0-9]*' <<<"$out" | head -1 | cut -d: -f2
-}
-
-# ---------- архив ----------
-sysdump() {
-  local d=$1; mkdir -p "$d/files"
-  crontab -l >"$d/crontab-root.txt" 2>/dev/null || true
-  ufw status verbose >"$d/ufw-status.txt" 2>&1 || true
-  docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' >"$d/docker-ps.txt" 2>&1 || true
-  sysctl -a 2>/dev/null | grep -E 'tcp_congestion_control|default_qdisc|ip_forward' >"$d/sysctl-key.txt" || true
-  local f
-  for f in /etc/ufw/user.rules /etc/ufw/user6.rules /etc/sysctl.conf /etc/sysctl.d /etc/crontab /etc/cron.d \
-           /etc/ssh/sshd_config /etc/ssh/sshd_config.d \
-           "$PATHS_FILE" "$EXCL_FILE" /etc/systemd/system/ddbackup.service /etc/systemd/system/ddbackup.timer; do
-    [[ -e $f ]] && cp -a --parents "$f" "$d/files/" 2>/dev/null || true
-  done
-}
-
-build_archive() { # результат: переменная ARCH (зашифрованный файл)
-  local ts incl=() excl=() p rc=0
-  ts=$(date +%Y%m%d-%H%M%S)
-  WORK=$(mktemp -d /var/tmp/ddbackup.XXXXXX)
-  mkdir -p "$WORK/stage/_system"
-  sysdump "$WORK/stage/_system"
-
-  [[ -f $PATHS_FILE ]] || die "нет $PATHS_FILE"
-  while IFS= read -r p; do
-    [[ -z $p || $p == \#* ]] && continue
-    if [[ -e $p ]]; then incl+=("${p#/}"); else log "WARN: путь $p не существует, пропускаю"; fi
-  done <"$PATHS_FILE"
-  [[ ${#incl[@]} -gt 0 ]] || die "нечего бэкапить"
-  if [[ -f $EXCL_FILE ]]; then
-    while IFS= read -r p; do
-      [[ -z $p || $p == \#* ]] && continue
-      excl+=(--exclude="${p#/}")
-    done <"$EXCL_FILE"
+ask() {
+  local val hint=${3:-} opts=()
+  if [[ ${4:-} == secret ]]; then
+    opts=(-s); if [[ -n $hint ]]; then hint='Enter: оставить'; fi
   fi
-
-  local plain="$WORK/${HOST_LABEL}-${ts}.tar.gz"
-  tar -czf "$plain" --warning=no-file-changed -C / "${excl[@]}" "${incl[@]}" -C "$WORK/stage" _system || rc=$?
-  [[ $rc -le 1 ]] || die "tar завершился с кодом $rc"
-
-  [[ -s $KEY_FILE ]] || die "нет ключа шифрования $KEY_FILE (ddbackup setup). Без шифрования не отправляю: в архиве .env, ключи и токены"
-  ARCH="$plain.enc"
-  openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$KEY_FILE" -in "$plain" -out "$ARCH"
-  rm -f "$plain"
+  printf '%s%s: ' "$2" "${hint:+ [$hint]}" >&2
+  IFS= read -r "${opts[@]}" val || exit 1
+  if ((${#opts[@]})); then printf '\n' >&2; fi
+  printf -v "$1" '%s' "${val:-${3:-}}"
 }
+yesno() { local a; ask a "$1 (д/н)" н; [[ ${a,,} =~ ^(д|да|y|yes)$ ]]; }
 
-# ---------- ротация ----------
-prune() {
-  [[ -f $STATE ]] || return 0
-  local now cutoff hard keep=() line ts chat ids name id ok
-  now=$(date +%s); cutoff=$((now - RETENTION_DAYS * 86400)); hard=$((now - (RETENTION_DAYS + 3) * 86400))
-  while IFS=$'\t' read -r ts chat ids name; do
-    [[ -z $ts ]] && continue
-    if (( ts >= cutoff )); then keep+=("$ts"$'\t'"$chat"$'\t'"$ids"$'\t'"$name"); continue; fi
-    ok=1
-    for id in ${ids//,/ }; do
-      if ! tg deleteMessage -d "chat_id=$chat" -d "message_id=$id" 2>/dev/null | grep -q '"ok":true'; then ok=0; fi
-    done
-    if (( ok )); then
-      log "удалён старый бэкап: $name"
-    elif (( ts >= hard )); then
-      keep+=("$ts"$'\t'"$chat"$'\t'"$ids"$'\t'"$name")
-      log "WARN: не смог удалить $name, повторю в следующий раз"
-    else
-      log "WARN: $name не удаляется (скорее всего старше 48ч), убираю из учёта, удали вручную"
-    fi
-  done <"$STATE"
-  if [[ ${#keep[@]} -gt 0 ]]; then printf '%s\n' "${keep[@]}" >"$STATE.tmp"; else : >"$STATE.tmp"; fi
-  mv "$STATE.tmp" "$STATE"
+fields=(BOT_TOKEN CHAT_ID THREAD_ID HOST_LABEL PROXY_MODE PROXY_URL BACKUP_TIME RETENTION_DAYS CHUNK_MB KEY_FILE)
+BOT_TOKEN= CHAT_ID= THREAD_ID= HOST_LABEL=$(hostname) PROXY_MODE=none PROXY_URL=
+BACKUP_TIME=04:00 RETENTION_DAYS=7 CHUNK_MB=45 KEY_FILE=$ETC/key
+read_config() {
+  local line k v
+  [[ -f $CONF ]] || die 'Сначала выполните ddbackup setup'
+  # Старый printf %q: снимаем обратные слеши, не выполняя shell-код.
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == '#'* ]] && continue
+    k=${line%%=*}; v=${line#*=}
+    [[ $k =~ ^[A-Z_]+$ && " ${fields[*]} " == *" $k "* && $line == *=* ]] || die 'Некорректная строка конфигурации'
+    [[ $v != "''" ]] || v=
+    [[ $v != \$\'* ]] || die "Недопустимые управляющие символы: $k"
+    printf -v "$k" '%s' "${v//\\/}"
+  done < "$CONF"
 }
-
-# ---------- команды ----------
-cmd_run() {
-  local nosend=0; [[ ${1-} == --no-send ]] && nosend=1
-  load_conf
-  exec 9>"$LOCK"; flock -n 9 || die "уже выполняется другой запуск"
-  trap 'rm -rf "${WORK:-}"' EXIT
-  build_archive
-  local size sum name; size=$(stat -c %s "$ARCH"); sum=$(sha256sum "$ARCH" | cut -c1-16); name=$(basename "$ARCH")
-  log "архив: $name, $((size / 1024)) КБ, sha256=$sum…"
-
-  if (( nosend )); then
-    mkdir -p "$STATE_DIR/out"; mv "$ARCH" "$STATE_DIR/out/"; log "--no-send: лежит в $STATE_DIR/out/$name"; return 0
+validate() {
+  [[ $BOT_TOKEN =~ ^[0-9]+:[a-zA-Z0-9_-]+$ ]] || die 'Неверный формат токена'
+  [[ $CHAT_ID =~ ^(-?[1-9][0-9]*|@[A-Za-z0-9_]+)$ ]] || die 'Неверный chat_id'
+  [[ -z $THREAD_ID || $THREAD_ID =~ ^[1-9][0-9]*$ ]] || die 'Неверный ID топика'
+  [[ $HOST_LABEL =~ ^[[:alnum:]_][[:alnum:]_.-]{0,79}$ ]] || die 'Метка: буквы, цифры, точка, дефис, подчёркивание'
+  [[ $BACKUP_TIME =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die 'Ожидается время 00:00..23:59'
+  [[ $CHUNK_MB =~ ^([1-9]|[1-3][0-9]|4[0-7])$ ]] || die 'Размер части: 1..47 МиБ'
+  [[ $RETENTION_DAYS =~ ^[1-9][0-9]{0,3}$ ]] || die 'Срок: 1..9999 дней'
+  [[ $KEY_FILE == /* && $KEY_FILE != *\\* ]] || die 'Нужен абсолютный путь к ключу'
+  [[ $PROXY_MODE =~ ^(none|auto|proxy)$ ]] || die 'Неверный режим прокси'
+  if [[ $PROXY_MODE != none ]]; then
+    [[ $PROXY_URL =~ ^(https?|socks5h?)://[^[:space:][:cntrl:]]+$ && $PROXY_URL != *\"* && $PROXY_URL != *\\* ]] || die 'Проверьте URL прокси'
   fi
-
-  choose_proxy
-  local files=("$ARCH") limit=$((CHUNK_MB * 1024 * 1024))
-  if (( size > limit )); then
-    split -b "${CHUNK_MB}M" -d -a 3 "$ARCH" "$ARCH.part"
-    mapfile -t files < <(ls "$ARCH".part*)
-    log "больше ${CHUNK_MB} МБ, режу на ${#files[@]} частей"
-  fi
-
-  local ids=() f id i n=${#files[@]} try cap
-  for i in "${!files[@]}"; do
-    f=${files[$i]}; cap="$HOST_LABEL $(date '+%F %H:%M') | $(basename "$f") | $((i + 1))/$n | sha256(всего)=$sum"
-    id=""
-    for try in 1 2 3; do
-      id=$(send_doc "$f" "$cap") && break || { log "отправка не удалась (попытка $try/3)"; id=""; sleep $((try * 10)); }
-    done
-    [[ -n $id ]] || die "не удалось отправить $(basename "$f")"
-    ids+=("$id")
-  done
-  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHAT_ID" "$(IFS=,; echo "${ids[*]}")" "$name" >>"$STATE"
-  date +%s >"$LAST_OK"
-  log "отправлено: $name (${n} шт.)"
-  prune   # только после успешной отправки нового
 }
-
-cmd_test() {
-  load_conf; choose_proxy
-  local extra=(); [[ -n $THREAD_ID ]] && extra+=(-d "message_thread_id=$THREAD_ID")
-  tg sendMessage -d "chat_id=$CHAT_ID" "${extra[@]}" --data-urlencode "text=ddbackup test: $HOST_LABEL, $(date '+%F %T')" | grep -q '"ok":true' \
-    && log "тест ок (прокси: ${ACTIVE_PROXY:-нет})" || die "Telegram не принял сообщение, проверь токен/chat_id/прокси"
-}
-
-cmd_status() {
-  load_conf
-  echo "сервер:      $HOST_LABEL"
-  echo "время:       $BACKUP_TIME (время сервера), хранить $RETENTION_DAYS дн."
-  echo "прокси:      $PROXY_MODE ${PROXY_URL:+($PROXY_URL)}"
-  echo "ключ:        $KEY_FILE $([[ -s $KEY_FILE ]] && echo ok || echo ОТСУТСТВУЕТ)"
-  if [[ -f $LAST_OK ]]; then echo "последний ок: $(date -d @"$(cat "$LAST_OK")" '+%F %T')"; else echo "последний ок: ещё не было"; fi
-  echo "в учёте:     $( [[ -f $STATE ]] && wc -l <"$STATE" || echo 0 ) бэкапов"
-  systemctl list-timers ddbackup.timer --no-pager 2>/dev/null | head -3 || true
-  echo "--- пути:"; grep -vE '^\s*(#|$)' "$PATHS_FILE" || true
-}
-
-cmd_edit() { need_root; "${EDITOR:-nano}" "$PATHS_FILE"; "${EDITOR:-nano}" "$EXCL_FILE"; }
-
-cmd_timer() {
-  need_root; load_conf
-  case ${1-} in
-    install)
-      cat >/etc/systemd/system/ddbackup.service <<EOF
-[Unit]
-Description=ddbackup: бэкап конфигов в Telegram
-After=network-online.target docker.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$SELF run
-Nice=10
-IOSchedulingClass=idle
-EOF
-      cat >/etc/systemd/system/ddbackup.timer <<EOF
-[Unit]
-Description=ddbackup daily
-
-[Timer]
-OnCalendar=*-*-* ${BACKUP_TIME}:00
-Persistent=true
-RandomizedDelaySec=60
-
-[Install]
-WantedBy=timers.target
-EOF
-      systemctl daemon-reload; systemctl enable --now ddbackup.timer
-      systemctl list-timers ddbackup.timer --no-pager | head -3 ;;
-    remove) systemctl disable --now ddbackup.timer; rm -f /etc/systemd/system/ddbackup.{service,timer}; systemctl daemon-reload ;;
-    status|"") systemctl status ddbackup.timer --no-pager || true; journalctl -u ddbackup.service -n 15 --no-pager || true ;;
-    *) die "timer install|remove|status" ;;
-  esac
-}
-
-cmd_decrypt() { # работает без конфига, годится для чистого сервера
-  local in=${1-} key=${2:-$ETC/key} out=${3-}
-  [[ -f $in ]] || die "использование: ddbackup decrypt файл.enc [ключ] [выход.tar.gz]  (части .partNNN сначала склей: cat x.enc.part* > x.enc)"
-  out=${out:-${in%.enc}}
-  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$key" -in "$in" -out "$out"
-  echo "готово: $out  (распаковка: tar -xzf $out -C /)"
-}
-
-cmd_setup() {
-  need_root; mkdir -p "$ETC" "$STATE_DIR"; chmod 700 "$ETC"
-  # shellcheck disable=SC1090
-  [[ -f $CONF ]] && source "$CONF" || true
-  local pm pdef=2
-  ask BOT_TOKEN "Токен бота-хранилища" "${BOT_TOKEN:-}"
-  ask CHAT_ID "chat_id чата/канала" "${CHAT_ID:-}"
-  ask THREAD_ID "ID топика (пусто, если не нужен)" "${THREAD_ID:-}"
-  ask HOST_LABEL "Метка сервера в названии файла" "${HOST_LABEL:-$(hostname)}"
-  echo "Прокси к Telegram: 1) не использовать  2) авто (напрямую, при неудаче через прокси)  3) всегда через прокси"
-  case ${PROXY_MODE:-auto} in none) pdef=1;; proxy) pdef=3;; esac
-  ask pm "Выбор" "$pdef"
-  case $pm in 1) PROXY_MODE=none;; 3) PROXY_MODE=proxy;; *) PROXY_MODE=auto;; esac
-  if [[ $PROXY_MODE != none ]]; then ask PROXY_URL "URL прокси (socks5h://host:port или http://host:port)" "${PROXY_URL:-socks5h://127.0.0.1:1080}"; else PROXY_URL=${PROXY_URL:-}; fi
-  ask BACKUP_TIME "Время бэкапа HH:MM (по времени сервера)" "${BACKUP_TIME:-04:00}"
-  ask RETENTION_DAYS "Хранить дней" "${RETENTION_DAYS:-7}"
-  ask CHUNK_MB "Размер части, МБ (лимит Bot API 50)" "${CHUNK_MB:-45}"
-  KEY_FILE=${KEY_FILE:-$ETC/key}
+load() { read_config; validate; }
+setup() {
+  lock; require openssl
+  mkdir -p "$ETC" "$DATA"; chmod 700 "$ETC" "$DATA"
+  if [[ -f $CONF ]]; then read_config; fi
+  title '01  Telegram'
+  ask BOT_TOKEN 'Токен бота (скрыт)' "$BOT_TOKEN" secret
+  ask CHAT_ID 'ID чата или @канал' "$CHAT_ID"
+  ask THREAD_ID 'Топик (минус: сбросить)' "$THREAD_ID"
+  if [[ $THREAD_ID == - ]]; then THREAD_ID=; fi
+  ask HOST_LABEL 'Метка сервера' "$HOST_LABEL"
+  title '02  Подключение'
+  ask PROXY_MODE 'none: напрямую / auto: резерв / proxy: всегда' "$PROXY_MODE"
+  if [[ $PROXY_MODE != none ]]; then ask PROXY_URL 'URL прокси, например socks5h://127.0.0.1:1080' "$PROXY_URL" secret; fi
+  title '03  Расписание и архив'
+  ask BACKUP_TIME 'Время сервера, ЧЧ:ММ' "$BACKUP_TIME"
+  echo 'Telegram обычно не удаляет сообщения старше 48 ч. Для длительного хранения настройте автоудаление в чате.'
+  ask RETENTION_DAYS 'Через сколько дней пытаться удалить' "$RETENTION_DAYS"
+  ask CHUNK_MB 'Размер части (1..47 МиБ)' "$CHUNK_MB"
+  validate
   if [[ ! -s $KEY_FILE ]]; then
-    umask 077; openssl rand -base64 33 >"$KEY_FILE"
-    echo; echo "=== КЛЮЧ ШИФРОВАНИЯ (сохрани В ДРУГОМ МЕСТЕ: менеджер паролей, не на этот сервер и не в этот чат) ==="
-    cat "$KEY_FILE"; echo "=== Без него бэкапы нельзя расшифровать, а при потере сервера файл $KEY_FILE пропадёт вместе с ним ==="; echo
+    [[ ! -e $KEY_FILE && ! -L $KEY_FILE ]] || die 'Пустой или повреждённый ключ, восстановите его вручную'
+    if [[ -f $CONF ]]; then yesno 'Старый ключ отсутствует! Создать новый только для будущих копий?' || exit 1; fi
+    (set -C; openssl rand -base64 33 > "$KEY_FILE")
   fi
-  [[ -f $PATHS_FILE ]] || cat >"$PATHS_FILE" <<'EOF'
-# что бэкапим, по одному пути в строке
-/opt/nginx
-/opt/remnanode
-/opt/ddvpn-telegram-bot
-/opt/rw-pair
-/var/www
-EOF
-  [[ -f $EXCL_FILE ]] || cat >"$EXCL_FILE" <<'EOF'
-# исключения (шаблоны tar)
-/opt/ddvpn-telegram-bot/.logs
-/opt/ddvpn-telegram-bot/backups
-*.log
-node_modules
-.git
-EOF
-  local v
-  { echo "# ddbackup, $(date -Is)"
-    for v in BOT_TOKEN CHAT_ID THREAD_ID HOST_LABEL PROXY_MODE PROXY_URL BACKUP_TIME RETENTION_DAYS CHUNK_MB KEY_FILE; do
-      printf '%s=%q\n' "$v" "${!v:-}"
-    done; } >"$CONF"
-  chmod 600 "$CONF" "$KEY_FILE"
-  log "конфиг записан в $CONF; пути: $PATHS_FILE, исключения: $EXCL_FILE"
-  ask v "Отправить тестовое сообщение сейчас? (y/n)" y
-  [[ $v == y ]] && cmd_test
-  ask v "Включить ежедневный таймер? (y/n)" y
-  [[ $v == y ]] && cmd_timer install
-  echo "Дальше: ddbackup run   (первый ручной запуск), ddbackup status"
+  chmod 600 "$KEY_FILE"
+  [[ -f $PATHS ]] || printf '%s\n' '# Абсолютные пути' /opt/nginx /opt/remnanode /opt/ddvpn-telegram-bot /opt/rw-pair /var/www > "$PATHS"
+  [[ -f $EXCL ]] || printf '%s\n' '# Шаблоны GNU tar' /opt/ddvpn-telegram-bot/{.logs,backups} '*.log' node_modules .git > "$EXCL"
+  TMP=$(mktemp "$CONF.XXXXXX")
+  local k
+  for k in "${fields[@]}"; do printf '%s=%q\n' "$k" "${!k}"; done > "$TMP"
+  mv -fT "$TMP" "$CONF"; TMP=
+  printf 'Настройки записаны. Храните отдельную защищённую копию ключа %s вне сервера!\n' "$KEY_FILE"
+  printf 'Проверьте пути: %s\n' "$PATHS"
+  if yesno 'Проверить Telegram?'; then test_message; fi
+  if yesno 'Установить или обновить таймер?'; then timer install; else echo 'Расписание systemd не изменено.'; fi
 }
 
-bootstrap() { # при запуске через bash <(curl ...) ставит себя в систему и перезапускается оттуда
-  [[ $0 == "$SELF" || -n ${DDB_NO_BOOTSTRAP:-} ]] && return 0
-  need_root
-  local t
-  for t in curl openssl tar flock; do
-    command -v "$t" >/dev/null || { apt-get update -qq && apt-get install -y -qq curl openssl tar util-linux; break; }
+proxy=
+tg() {
+  local method=$1; shift
+  {
+    printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$BOT_TOKEN" "$method"
+    printf 'proxy = "%s"\n' "$proxy"
+  } | curl -q -s --connect-timeout 10 --max-time "${TIMEOUT:-600}" --noproxy '' -K - "$@"
+}
+connect() {
+  require curl jq
+  proxy=
+  case $PROXY_MODE in
+    proxy) proxy=$PROXY_URL ;;
+    auto) if ! TIMEOUT=12 tg getMe | jq -e '.ok == true' >/dev/null; then proxy=$PROXY_URL; log 'Включён резервный прокси'; fi ;;
+  esac
+  target=(--form-string "chat_id=$CHAT_ID")
+  if [[ -n $THREAD_ID ]]; then target+=(--form-string "message_thread_id=$THREAD_ID"); fi
+}
+test_message() {
+  connect
+  tg sendMessage "${target[@]}" --form-string "text=ddbackup | $HOST_LABEL | $(date -Is)" | jq -e '.ok == true' >/dev/null || die 'Telegram недоступен. Проверьте сеть, токен, чат и права бота.'
+  log 'Тестовое сообщение доставлено'
+}
+prune() {
+  local now ts chat ids name id pending reply parts
+  now=$(date +%s); TMP=$(mktemp "$STATE.XXXXXX")
+  while IFS=$'\t' read -r ts chat ids name; do
+    [[ $ts =~ ^[1-9][0-9]{0,11}$ && $ids =~ ^[0-9]+(,[0-9]+)*$ ]] || die 'Повреждён sent.tsv'
+    pending=$ids
+    if (( now-ts >= RETENTION_DAYS*86400 )); then
+      if (( now-ts >= 172800 )); then
+        printf '%s\t%s\t%s\t%s\n' "$ts" "$chat" "$ids" "$name" >> "$DATA/manual.tsv"
+        log "Старше 48 ч: проверьте удаление вручную: $name"
+        continue
+      fi
+      pending=; IFS=, read -ra parts <<< "$ids"
+      for id in "${parts[@]}"; do
+        if reply=$(tg deleteMessage --data-urlencode "chat_id=$chat" -d "message_id=$id") && jq -e '.ok == true or .description == "Bad Request: message to delete not found"' <<< "$reply" >/dev/null; then continue; fi
+        pending+=${pending:+,}$id
+      done
+      if [[ -n $pending ]]; then log "Не все части удалены: $name"; fi
+    fi
+    if [[ -n $pending ]]; then printf '%s\t%s\t%s\t%s\n' "$ts" "$chat" "$pending" "$name" >> "$TMP"; fi
+  done < "$STATE"
+  mv -fT "$TMP" "$STATE"; TMP=
+}
+snapshot() {
+  local d=$WORK/_system f
+  mkdir -p "$d/files"
+  crontab -l > "$d/crontab-root.txt" 2>/dev/null || :
+  ufw status verbose > "$d/ufw-status.txt" 2>/dev/null || :
+  docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}' > "$d/docker-ps.txt" 2>/dev/null || :
+  sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.ip_forward > "$d/sysctl-key.txt" 2>/dev/null || :
+  for f in /etc/ufw/user{,6}.rules /etc/sysctl.{conf,d} /etc/crontab /etc/cron.d /etc/ssh/sshd_config{,.d} "$PATHS" "$EXCL" "$UNIT".{service,timer}; do
+    if [[ -e $f ]]; then cp -a --parents "$f" "$d/files/"; fi
   done
-  if curl -fsSL "$SCRIPT_URL" -o "$SELF.new" 2>/dev/null && bash -n "$SELF.new"; then :
-  elif [[ -f $0 ]]; then cp "$0" "$SELF.new"; log "WARN: не скачался $SCRIPT_URL, ставлю из локального файла"
-  else die "не удалось скачать $SCRIPT_URL"; fi
-  install -m755 "$SELF.new" "$SELF"; rm -f "$SELF.new"
-  log "установлен $SELF"
-  exec "$SELF" "$@"
 }
-
-cmd_update() {
-  need_root
-  curl -fsSL "$SCRIPT_URL" -o "$SELF.new" || die "не скачался $SCRIPT_URL"
-  bash -n "$SELF.new" || die "скачанный файл повреждён, обновление отменено"
-  install -m755 "$SELF.new" "$SELF"; rm -f "$SELF.new"; log "обновлено"
+cipher=(-aes-256-cbc -pbkdf2 -iter 200000)
+run() {
+  [[ $# == 0 || ( $# == 1 && $1 == --no-send ) ]] || die 'run [--no-send]'
+  lock; load; require openssl tar gzip sha256sum
+  [[ -f $KEY_FILE && -s $KEY_FILE ]] || die 'Ключ отсутствует'
+  [[ -f $PATHS && -f $EXCL ]] || die 'Нет списка путей или исключений'
+  mkdir -p "$DATA"; chmod 700 "$DATA"
+  WORK=$(mktemp -d /var/tmp/ddbackup.XXXXXXXX)
+  local p name arch size sum f i id try reply delay ids= incl=() excl=() files=()
+  while IFS= read -r p || [[ -n $p ]]; do
+    p=${p%$'\r'}; [[ -z $p || $p == '#'* ]] && continue
+    [[ $p == /* && $p != / && $p == "$(realpath -ms -- "$p")" ]] || die "Нужен нормализованный абсолютный путь без завершающего /: $p"
+    if [[ -e $p ]]; then incl+=("--add-file=${p#/}"); else log "Пропущен отсутствующий путь: $p"; fi
+  done < "$PATHS"
+  ((${#incl[@]})) || die 'Нет доступных путей. Измените paths.list через ddbackup edit'
+  while IFS= read -r p || [[ -n $p ]]; do
+    p=${p%$'\r'}; [[ -z $p || $p == '#'* ]] && continue
+    excl+=(--exclude="${p#/}")
+  done < "$EXCL"
+  for p in "$WORK" "$DATA" "$KEY_FILE" "$CONF" "$LOG"; do excl+=(--exclude="${p#/}"); done
+  log "[1/3] Системный снимок и ${#incl[@]} путей"
+  snapshot
+  name="$HOST_LABEL-$(date +%Y%m%d-%H%M%S)-${WORK##*.}.tar.gz.enc"; arch=$WORK/$name
+  log '[2/3] Сжатие и шифрование'
+  tar -czf - "${excl[@]}" -C / "${incl[@]}" -C "$WORK" _system | openssl enc "${cipher[@]}" -salt -pass "file:$KEY_FILE" -out "$arch"
+  size=$(stat -c %s "$arch"); sum=$(sha256sum "$arch"); sum=${sum%% *}
+  log "$name | $size байт | SHA256 $sum"
+  if [[ ${1:-} == --no-send ]]; then
+    mkdir -p "$DATA/out"; mv "$arch" "$DATA/out/"; log "[3/3] Локально: $DATA/out/$name"; return
+  fi
+  connect; files=("$arch")
+  if (( size > CHUNK_MB*1048576 )); then
+    split -b "${CHUNK_MB}M" -d -a 4 "$arch" "$arch.part"
+    files=("$arch".part*)
+  fi
+  for i in "${!files[@]}"; do
+    f=${files[i]}; log "[3/3] Telegram | часть $((i+1))/${#files[@]}"
+    for try in 1 2 3; do
+      reply=$(tg sendDocument "${target[@]}" --form-string "caption=${f##*/} | $((i+1))/${#files[@]} | SHA256 всего: $sum" -F "document=@$f") || reply='{}'
+      if id=$(jq -er 'select(.ok == true) | .result.message_id | numbers' <<< "$reply" 2>/dev/null) && [[ $id =~ ^[1-9][0-9]*$ ]]; then break; fi
+      if (( try == 3 )); then
+        if [[ -n $ids ]]; then printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHAT_ID" "$ids" "$name" >> "$DATA/manual.tsv"; fi
+        die "Не отправлена часть $((i+1)); проверьте журнал manual.tsv и чат"
+      fi
+      delay=$(jq -r '.parameters.retry_after // empty' <<< "$reply" 2>/dev/null) || delay=
+      [[ $delay =~ ^[1-9][0-9]{0,3}$ ]] || delay=$((try*5))
+      log "Повтор через $delay с"; sleep "$delay"
+    done
+    ids+=${ids:+,}$id
+  done
+  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHAT_ID" "$ids" "$name" >> "$STATE"
+  date +%s > "$DATA/last_ok"; log 'Все части доставлены'; prune
 }
-
-cmd_uninstall() {
-  need_root
-  systemctl disable --now ddbackup.timer 2>/dev/null || true
-  rm -f /etc/systemd/system/ddbackup.{service,timer} "$SELF"; systemctl daemon-reload 2>/dev/null || true
-  echo "Удалены команда и таймер. Остались $ETC (конфиг и ключ) и $STATE_DIR: убери вручную, если не нужны."
+decrypt() {
+  local src=${1:-} key=${2:-$ETC/key} out=${3:-} base parts=()
+  [[ -f $src && -s $key ]] || die 'decrypt файл.enc[.part0000] [ключ] [выход.tar.gz]'
+  base=$src; parts=("$src")
+  if [[ $src =~ ^(.+\.enc)\.part[0-9]+$ ]]; then base=${BASH_REMATCH[1]}; parts=("$base".part[0-9]*); fi
+  [[ $base == *.enc ]] || die 'Нужен файл .enc или его часть'
+  out=${out:-${base%.enc}}
+  [[ ! -e $out && ! -L $out ]] || die "Файл уже существует: $out"
+  TMP=$(mktemp -- "$out.XXXXXX")
+  cat -- "${parts[@]}" | openssl enc -d "${cipher[@]}" -pass "file:$key" -out "$TMP"
+  gzip -t -- "$TMP"; tar -tzf "$TMP" >/dev/null
+  ln -T -- "$TMP" "$out"
+  printf 'Архив проверен: %s. Распакуйте сначала в отдельный пустой каталог.\n' "$out"
 }
-
-cmd_menu() {
-  need_root
-  [[ -f $CONF ]] || { cmd_setup; return; }
-  local c
-  while true; do
-    cat <<'EOF'
-
-=== ddbackup ===
- 1) Сделать бэкап сейчас
- 2) Статус
- 3) Настройки (токен, прокси, время, срок хранения)
- 4) Пути и исключения
- 5) Тест Telegram
- 6) Включить/обновить ежедневный таймер
- 7) Расшифровать файл
- 8) Обновить скрипт
- 9) Удалить скрипт и таймер
- 0) Выход
-EOF
-    read -r -p "> " c || return 0
+timer() {
+  require systemctl
+  case ${1:-status} in
+    install)
+      load; [[ -x $SELF ]] || die 'Сначала выполните install'
+      [[ $ETC == /etc/ddbackup && $DATA == /var/lib/ddbackup ]] || die 'Таймер требует стандартных каталогов'
+      printf '%s\n' '[Unit]' 'Description=ddbackup Telegram backup' 'After=network-online.target docker.service' 'Wants=network-online.target' '' '[Service]' 'Type=oneshot' "ExecStart=$SELF run" 'Nice=10' 'IOSchedulingClass=idle' > "$UNIT.service"
+      printf '%s\n' '[Unit]' 'Description=ddbackup daily' '' '[Timer]' "OnCalendar=*-*-* $BACKUP_TIME:00" 'Persistent=true' '' '[Install]' 'WantedBy=timers.target' > "$UNIT.timer"
+      chmod 644 "$UNIT".{timer,service}
+      systemctl daemon-reload; systemctl enable ddbackup.timer; systemctl restart ddbackup.timer
+      systemctl list-timers ddbackup.timer --no-pager ;;
+    remove)
+      if [[ -f $UNIT.timer ]]; then systemctl disable --now ddbackup.timer; fi
+      rm -f "$UNIT".{timer,service}; systemctl daemon-reload ;;
+    status) systemctl status ddbackup.timer --no-pager || :; journalctl -u ddbackup.service -n 15 --no-pager ;;
+    *) die 'timer install|remove|status' ;;
+  esac
+}
+dashboard() {
+  local last='нет отправок' active='выключен' stamp
+  if [[ -s $DATA/last_ok ]]; then stamp=$(<"$DATA/last_ok"); last=$(date -d "@$stamp" '+%F %T' 2>/dev/null) || last='неизвестно'; fi
+  if systemctl is-active --quiet ddbackup.timer 2>/dev/null; then active='активен'; fi
+  title "2.0   $(hostname)   $(date '+%H:%M %Z')"
+  printf '  Таймер: %s   |   Telegram: %s\n' "$active" "$last"
+  if [[ ! -f $CONF ]]; then echo '  Первый запуск: выберите 3 для настройки.'; fi
+}
+status() {
+  dashboard; load
+  printf '  %s  |  %s  |  прокси: %s  |  %s МиБ\n  Попытка удаления: через %s дн. (лимит Telegram: 48 ч)\n' "$HOST_LABEL" "$BACKUP_TIME" "$PROXY_MODE" "$CHUNK_MB" "$RETENTION_DAYS"
+  if [[ -s $KEY_FILE ]]; then echo '  Ключ: есть'; else echo '  Ключ: отсутствует!'; fi
+  if [[ -f $STATE ]]; then printf '  В учёте: %s\n' "$(wc -l < "$STATE")"; fi
+  if [[ -s $DATA/manual.tsv ]]; then printf '  Проверьте вручную: %s/manual.tsv\n' "$DATA"; fi
+  systemctl list-timers ddbackup.timer --no-pager 2>/dev/null || :
+  title 'Пути'; cat "$PATHS"; title 'Исключения'; cat "$EXCL"
+}
+install_script() {
+  mkdir -p /usr/local/bin
+  TMP=$(mktemp "$SELF.XXXXXX")
+  if [[ $1 == update || ! -f $0 ]]; then
+    curl -q -fsSL --proto '=https' --proto-redir '=https' -m 60 "$URL" -o "$TMP"
+  else cp -- "$0" "$TMP"; fi
+  grep -q '^#!/usr/bin/env bash' "$TMP" && bash -n "$TMP" || die 'Некорректный скрипт'
+  chmod 755 "$TMP"; mv -fT "$TMP" "$SELF"; TMP=
+  printf 'Установлено: %s\n' "$SELF"
+}
+usage() {
+  title 'Справка'
+  printf '%s\n' '  ddbackup                         интерактивная панель' '  ddbackup setup | edit | status | logs | test' '  ddbackup run [--no-send]         отправить или оставить локально' '  ddbackup timer install|remove|status' '  ddbackup decrypt файл.enc[.part0000] [ключ] [выход.tar.gz]' '  ddbackup install | update | uninstall'
+}
+menu() {
+  [[ -t 0 ]] || { usage; return; }
+  local c f k out action args
+  while :; do
+    dashboard
+    printf '\n%s  КОПИИ%s                     %sУПРАВЛЕНИЕ%s\n' "$CYAN" "$RESET" "$CYAN" "$RESET"
+    printf '%s\n' '  1  Отправить в Telegram    3  Настроить' '  2  Сохранить локально      4  Пути и исключения' '  5  Проверить Telegram      6  Расписание' '  7  Расшифровать            8  Статус' '  9  Журнал                  u  Обновить' '  0  Выход                   x  Удалить' ''
+    ask c 'Выбор' 0
     case $c in
-      1) (cmd_run) || true ;;
-      2) (cmd_status) || true ;;
-      3) (cmd_setup) || true ;;
-      4) cmd_edit ;;
-      5) (cmd_test) || true ;;
-      6) (cmd_timer install) || true ;;
-      7) read -r -p "файл .enc: " f; read -r -p "ключ [$ETC/key]: " k; (cmd_decrypt "$f" "${k:-$ETC/key}") || true ;;
-      8) (cmd_update) || true ;;
-      9) cmd_uninstall; return 0 ;;
-      0|q) return 0 ;;
+      1) args=(run) ;; 2) args=(run --no-send) ;; 3) args=(setup) ;; 4) args=(edit) ;; 5) args=(test) ;;
+      6) ask action '1: включить / 2: выключить / 3: состояние / 0: назад' 3
+         case $action in 1) args=(timer install);; 2) args=(timer remove);; 3) args=(timer status);; *) continue;; esac ;;
+      7) ask f 'Архив или любая часть (Enter: назад)'; [[ -n $f ]] || continue
+         ask k 'Ключ' "$ETC/key"; ask out 'Выход (Enter: рядом с архивом)'; args=(decrypt "$f" "$k" "$out") ;;
+      8) args=(status) ;; 9) args=(logs) ;;
+      u) yesno 'Заменить установленный скрипт версией из сети?' || continue; args=(update) ;;
+      x) yesno 'Удалить команду и таймер, оставив ключ и данные?' || continue; args=(uninstall) ;;
+      0|q) return ;; *) echo 'Нет такого пункта'; continue ;;
     esac
+    # Отдельный Bash: условие if не отключает errexit внутри операции.
+    if bash "$0" "${args[@]}"; then
+      printf '\n%s  Готово%s\n' "$GREEN" "$RESET"
+      if [[ $c == x ]]; then return; fi
+      if [[ $c == u ]]; then exec "$SELF"; fi
+    else printf '\n%s  Операция не завершена (%s)%s\n' "$RED" "$?" "$RESET"; fi
+    ask c 'Enter для возврата'
   done
 }
-
-bootstrap "$@"
-
-case ${1-} in
-  "") cmd_menu ;;
-  setup) cmd_setup ;;
-  run) shift; need_root; cmd_run "$@" ;;
-  test) cmd_test ;;
-  status) cmd_status ;;
-  edit) cmd_edit ;;
-  timer) shift; cmd_timer "$@" ;;
-  decrypt) shift; cmd_decrypt "$@" ;;
-  update) cmd_update ;;
-  uninstall) cmd_uninstall ;;
-  *) sed -n '2,8p' "$0"; exit 1 ;;
+if [[ $0 == /dev/fd/* && -z ${DDB_NO_BOOTSTRAP:-} ]]; then
+  root; install_script install; exec "$SELF" "$@"
+fi
+case ${1:-menu} in
+  help|-h|--help) usage; exit ;;
+  decrypt) shift; decrypt "$@"; exit ;;
+esac
+root
+case ${1:-menu} in
+  menu) menu ;;
+  setup) setup ;;
+  run) shift; run "$@" ;;
+  status) status ;;
+  logs) tail -n 40 "$LOG" ;;
+  test) load; test_message ;;
+  edit) lock; "${EDITOR:-nano}" "$PATHS" "$EXCL" ;;
+  timer) shift; timer "$@" ;;
+  install|update) install_script "$1" ;;
+  uninstall) lock; if [[ -f $UNIT.timer || -f $UNIT.service ]]; then timer remove; fi; rm -f "$SELF"; echo "Оставлены $ETC и $DATA" ;;
+  *) usage; exit 2 ;;
 esac
