@@ -44,7 +44,7 @@ ask() {
   if ((${#opts[@]})); then printf '\n' >&2; fi
   printf -v "$1" '%s' "${val:-${3:-}}"
 }
-yesno() { local a; ask a "$1 (д/н)" н; [[ ${a,,} =~ ^(д|да|y|yes)$ ]]; }
+yesno() { local a; ask a "$1 (y/n)" n; [[ ${a,,} =~ ^(y|yes)$ ]]; }
 
 fields=(BOT_TOKEN CHAT_ID THREAD_ID HOST_LABEL PROXY_MODE PROXY_URL BACKUP_TIME RETENTION_DAYS CHUNK_MB KEY_FILE TARGET REMOTES)
 TARGET=telegram REMOTES=
@@ -305,10 +305,14 @@ send_request() {
   fi
   return 1
 }
+tg_card() {
+  printf '<b>ddbackup</b>  #%s\n──────────────\n<b>%s</b>\n' "$1" "$2"
+  printf '• <b>Сервер:</b> <code>%s</code>\n• <b>Дата:</b> %s\n' "$HOST_LABEL" "$(date '+%d.%m.%Y %H:%M %Z')"
+}
 test_message() {
   local reply id retryable
   connect
-  send_request sendMessage --form-string "text=ddbackup | $HOST_LABEL | $(date -Is)" || die 'Нет подтверждения тестового сообщения'
+  send_request sendMessage --form-string parse_mode=HTML --form-string "text=$(tg_card backup_test 'Проверка отправки в Telegram')" || die 'Нет подтверждения тестового сообщения'
   if [[ -n $proxy ]]; then log 'Тестовое сообщение доставлено через прокси'; else log 'Тестовое сообщение доставлено напрямую'; fi
 }
 prune() {
@@ -393,10 +397,16 @@ run() {
     split -b "${CHUNK_MB}M" -d -a 4 "$arch" "$arch.part"
     files=("$arch".part*)
   fi
+  local card caption
+  card=$(tg_card backup_success 'Резервная копия создана')
+  card+=$(printf '\n• <b>Размер архива:</b> %s\n• <b>Шифрование:</b> AES-256-CBC' "$(numfmt --to=iec-i --suffix=B "$size" || printf '%s байт' "$size")")
   for i in "${!files[@]}"; do
     f=${files[i]}; log "[3/3] Telegram | часть $((i+1))/${#files[@]}"
+    caption=$card
+    if (( ${#files[@]} > 1 )); then caption+=$'\n'"• <b>Часть:</b> $((i+1)) из ${#files[@]}"; fi
+    caption+=$'\n\n<b>SHA-256 всего архива</b>\n'"<code>$sum</code>"
     for try in 1 2 3; do
-      if send_request sendDocument --form-string "caption=${f##*/} | $((i+1))/${#files[@]} | SHA256 всего: $sum" -F "document=@$f"; then break; fi
+      if send_request sendDocument --form-string parse_mode=HTML --form-string "caption=$caption" -F "document=@$f"; then break; fi
       if (( !retryable || try == 3 )); then
         if [[ -n $ids ]]; then
           printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHAT_ID" "$ids" "$name" >> "$DATA/manual.tsv"
