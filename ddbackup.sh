@@ -2,7 +2,7 @@
 # ddbackup — бэкап конфигов сервера в Telegram (шифрование, прокси, ротация)
 #
 # Запуск одной командой (ставит себя в /usr/local/bin/ddbackup и открывает меню):
-#   bash <(curl -Ls https://raw.githubusercontent.com/fxfuren/ddbackup/main/ddbackup.sh)
+#   bash <(curl -Ls https://raw.githubusercontent.com/dd-devgroup/ddbackup/main/ddbackup.sh)
 # Потом просто: ddbackup
 # Команды: setup | run [--no-send] | test | status | edit | timer install|remove|status | decrypt <файл> [ключ] [выход] | update | uninstall
 set -Eeuo pipefail
