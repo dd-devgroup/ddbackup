@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ddbackup 2.0 | Linux, Bash 4.4+, GNU tar/coreutils, openssl, curl, jq, flock
+# ddbackup | Linux, Bash 4.4+, GNU tar/coreutils, openssl, curl, jq, flock
 set -Eeuo pipefail
 umask 077
 unset TAR_OPTIONS
@@ -260,7 +260,7 @@ dashboard() {
   local last='нет отправок' active='выключен' stamp
   if [[ -s $DATA/last_ok ]]; then stamp=$(<"$DATA/last_ok"); last=$(date -d "@$stamp" '+%F %T' 2>/dev/null) || last='неизвестно'; fi
   if systemctl is-active --quiet ddbackup.timer 2>/dev/null; then active='активен'; fi
-  title "2.0   $(hostname)   $(date '+%H:%M %Z')"
+  title "$(hostname)   $(date '+%H:%M %Z')"
   printf '  Таймер: %s   |   Telegram: %s\n' "$active" "$last"
   if [[ ! -f $CONF ]]; then echo '  Первый запуск: выберите 3 для настройки.'; fi
 }
@@ -287,14 +287,92 @@ usage() {
   title 'Справка'
   printf '%s\n' '  ddbackup                         интерактивная панель' '  ddbackup setup | edit | status | logs | test' '  ddbackup run [--no-send]         отправить или оставить локально' '  ddbackup timer install|remove|status' '  ddbackup decrypt файл.enc[.part0000] [ключ] [выход.tar.gz]' '  ddbackup install | update | uninstall'
 }
+leave_screen() {
+  trap - WINCH
+  printf '\033[0m\033[?25h\033[?1049l'
+  trap cleanup EXIT
+}
+cell() {
+  local text=$3 width=$4 pad
+  text=${text:0:width}
+  printf -v pad '%*s' "$((width-${#text}))" ''
+  printf -v frame '%s\033[%d;%dH%s%s%s\033[0m' "$frame" "$1" "$2" "${5:-}" "$text" "$pad"
+}
+draw_menu() {
+  local rows cols frame=$'\e[?25l\e[H\e[2J' bar i y style marker start=0
+  read -r rows cols < <(stty size) || { rows=24; cols=80; }
+  if (( rows < 8 || cols < 24 )); then
+    printf '%sУвеличьте окно (24x8)' "$frame"; return
+  fi
+  local w=$((cols-4)) h=$((rows-6)) left right x=3
+  left=$w
+  if (( w >= 72 && h >= 12 )); then left=$((w*2/5)); ((left>=30)) || left=30; fi
+  right=$((w-left-4))
+  printf -v bar '%*s' "$w" ''; bar=${bar// /─}
+  cell 1 3 'DDBACKUP' "$w" "$CYAN"
+  if (( w >= 36 )); then cell 1 $((cols-26)) "$server" 25; fi
+  cell 2 3 "$bar" "$w" "$CYAN"
+  cell 3 3 "ДЕЙСТВИЯ   $((pos+1))/${#labels[@]}" "$left" "$CYAN"
+  if (( pos >= h )); then start=$((pos-h+1)); fi
+  for ((i=start; i<${#labels[@]} && i<start+h; i++)); do
+    y=$((4+i-start)); style=; marker=' '
+    if (( i == pos )); then style=$'\e[7m'; marker='›'; fi
+    cell "$y" 3 "$marker ${keys:i:1}  ${labels[i]}" "$left" "$style"
+  done
+  if (( right > 0 )); then
+    x=$((left+7))
+    for ((y=3; y<rows-2; y++)); do cell "$y" "$((x-2))" '│' 1 "$CYAN"; done
+    cell 3 "$x" 'СОСТОЯНИЕ' "$right" "$CYAN"
+    cell 5 "$x" "Таймер     $active" "$right"
+    cell 6 "$x" "Отправка   $last" "$right"
+    cell 7 "$x" "Настройки  $config" "$right"
+    cell 9 "$x" "${bar:0:right}" "$right" "$CYAN"
+    cell 11 "$x" "${labels[pos]}" "$right" "$CYAN"
+    cell 13 "$x" "${hints[pos]}" "$right"
+  fi
+  cell "$((rows-2))" 3 "$bar" "$w" "$CYAN"
+  if (( w >= 48 )); then
+    cell "$((rows-1))" 3 '↑ ↓  Выбор    Enter  Открыть    q  Выход' "$w"
+  else cell "$((rows-1))" 3 '↑↓  Enter  q: выход' "$w"; fi
+  printf '%s' "$frame"
+}
 menu() {
-  [[ -t 0 ]] || { usage; return; }
-  local c f k out action args
+  [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]] || { usage; return; }
+  local c f k out action args seq pos=0 dirty=1 server active last config stamp
+  local keys=127534689ux0
+  local labels=('Отправить в Telegram' 'Сохранить локально' 'Расшифровать архив' 'Проверить Telegram' 'Настройки' 'Пути и исключения' 'Расписание' 'Статус' 'Журнал' 'Обновить' 'Удалить ddbackup' 'Выход')
+  local hints=('Создать и отправить копию' 'Оставить архив на сервере' 'Открыть .enc или его часть' 'Отправить тестовое сообщение' 'Бот, прокси и параметры архива' 'Изменить состав копии' 'Управление таймером systemd' 'Проверить ключ и список путей' 'Последние 40 строк журнала' 'Загрузить скрипт из репозитория' 'Сохранить ключ и данные' 'Вернуться в терминал')
+  server=$(hostname)
+  [[ -f $CONF ]] || pos=4
+  trap 'leave_screen; cleanup' EXIT
+  trap 'dirty=1' WINCH
+  printf '\033[?1049h'
   while :; do
-    dashboard
-    printf '\n%s  КОПИИ%s                     %sУПРАВЛЕНИЕ%s\n' "$CYAN" "$RESET" "$CYAN" "$RESET"
-    printf '%s\n' '  1  Отправить в Telegram    3  Настроить' '  2  Сохранить локально      4  Пути и исключения' '  5  Проверить Telegram      6  Расписание' '  7  Расшифровать            8  Статус' '  9  Журнал                  u  Обновить' '  0  Выход                   x  Удалить' ''
-    ask c 'Выбор' 0
+    active='выключен'; last='ещё не было'; config='не заданы'
+    if systemctl is-active --quiet ddbackup.timer 2>/dev/null; then active='активен'; fi
+    if [[ -f $CONF ]]; then config='заданы'; fi
+    if [[ -s $DATA/last_ok ]]; then stamp=$(<"$DATA/last_ok"); last=$(date -d "@$stamp" '+%d.%m.%Y %H:%M' 2>/dev/null) || last='неизвестно'; fi
+    dirty=1
+    while :; do
+      if ((dirty)); then dirty=0; draw_menu; fi
+      if IFS= read -rsn1 -t 0.3 c; then :; elif (( $? > 128 )); then continue; else return 0; fi
+      if [[ $c == $'\e' ]]; then
+        IFS= read -rsn2 -t 0.15 seq || continue
+        case $seq in '[A'|OA) c=k ;; '[B'|OB) c=j ;; *) continue ;; esac
+      fi
+      dirty=1
+      case $c in
+        k) pos=$(( (pos+${#labels[@]}-1)%${#labels[@]} )); continue ;;
+        j) pos=$(( (pos+1)%${#labels[@]} )); continue ;;
+        '') c=${keys:pos:1} ;;
+        q|0) return 0 ;;
+        [1-9ux]) seq=${keys%%"$c"*}; pos=${#seq} ;;
+        *) continue ;;
+      esac
+      break
+    done
+    printf '\033[H\033[2J\033[?25h'
+    title "${labels[pos]}"
     case $c in
       1) args=(run) ;; 2) args=(run --no-send) ;; 3) args=(setup) ;; 4) args=(edit) ;; 5) args=(test) ;;
       6) ask action '1: включить / 2: выключить / 3: состояние / 0: назад' 3
@@ -310,7 +388,7 @@ menu() {
     if bash "$0" "${args[@]}"; then
       printf '\n%s  Готово%s\n' "$GREEN" "$RESET"
       if [[ $c == x ]]; then return; fi
-      if [[ $c == u ]]; then exec "$SELF"; fi
+      if [[ $c == u ]]; then leave_screen; exec "$SELF"; fi
     else printf '\n%s  Операция не завершена (%s)%s\n' "$RED" "$?" "$RESET"; fi
     ask c 'Enter для возврата'
   done
