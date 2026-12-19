@@ -87,8 +87,8 @@ pick() {
     printf '  %s\n\n' "$note"
     for i in "${!options[@]}"; do
       prefix='  '
-      if (( i == index )); then prefix="${CYAN}› "; fi
-      printf '  %s%s  %s%s\n' "$prefix" "${shortcuts:i:1}" "${options[i]}" "$RESET"
+      if (( i == index )); then prefix="${GREEN}▸ ${GREEN:+$'\e[1;97;42m'}"; fi
+      printf '  %s %s. %s %s\n' "$prefix" "${shortcuts:i:1}" "${options[i]}" "$RESET"
     done
     printf '\n  ↑ ↓  Выбор    Enter  Принять    0  Назад\n'
     if [[ -t 0 ]]; then IFS= read -rsn1 key || exit 1; else IFS= read -r key || exit 1; fi
@@ -254,9 +254,39 @@ connect() {
   target=(--form-string "chat_id=$CHAT_ID")
   if [[ -n $THREAD_ID ]]; then target+=(--form-string "message_thread_id=$THREAD_ID"); fi
 }
+send_request() {
+  local method=$1 route=напрямую rc code detail
+  shift
+  [[ -z $proxy ]] || route='через прокси'
+  retryable=1
+  if reply=$(tg "$method" "${target[@]}" "$@"); then
+    if id=$(jq -er 'select(.ok == true) | .result.message_id | numbers' <<< "$reply" 2>/dev/null) && [[ $id =~ ^[1-9][0-9]*$ ]]; then return 0; fi
+    code=$(jq -er '.error_code | numbers' <<< "$reply" 2>/dev/null) || code=
+    detail=$(jq -er '.description | strings | gsub("[[:cntrl:]]"; " ") | .[:240]' <<< "$reply" 2>/dev/null) || detail=
+    detail=${detail//"$BOT_TOKEN"/[скрыто]}
+    if [[ -n $PROXY_URL ]]; then detail=${detail//"$PROXY_URL"/[скрыто]}; fi
+    if [[ $code =~ ^4[0-9]{2}$ && $code != 429 && $code != 408 ]]; then retryable=0; fi
+    log "$method ($route): Telegram ${code:-?}: ${detail:-нет подтверждения отправки, проверьте чат}"
+  else
+    rc=$?; reply=
+    case $rc in
+      5|6) detail='ошибка DNS' ;;
+      7) detail='нет соединения, проверьте адрес и порт' ;;
+      26) detail='не удалось прочитать файл'; retryable=0 ;;
+      28) detail='истекло время ожидания' ;;
+      35|60) detail='ошибка TLS или сертификата' ;;
+      52|55|56) detail='соединение прервано при передаче' ;;
+      97) detail='ошибка SOCKS, проверьте доступ прокси к Telegram' ;;
+      *) detail='запрос не завершён' ;;
+    esac
+    log "$method ($route): curl $rc: $detail"
+  fi
+  return 1
+}
 test_message() {
+  local reply id retryable
   connect
-  tg sendMessage "${target[@]}" --form-string "text=ddbackup | $HOST_LABEL | $(date -Is)" | jq -e '.ok == true' >/dev/null || die 'Telegram недоступен. Проверьте сеть, токен, чат и права бота.'
+  send_request sendMessage --form-string "text=ddbackup | $HOST_LABEL | $(date -Is)" || die 'Нет подтверждения тестового сообщения'
   if [[ -n $proxy ]]; then log 'Тестовое сообщение доставлено через прокси'; else log 'Тестовое сообщение доставлено напрямую'; fi
 }
 prune() {
@@ -301,7 +331,7 @@ run() {
   [[ -f $PATHS && -f $EXCL ]] || die 'Нет списка путей или исключений'
   mkdir -p "$DATA"; chmod 700 "$DATA"
   WORK=$(mktemp -d /var/tmp/ddbackup.XXXXXXXX)
-  local p name arch size sum f i id try reply delay ids= incl=() excl=() files=()
+  local p name arch size sum f i id try reply retryable delay ids= incl=() excl=() files=()
   while IFS= read -r p || [[ -n $p ]]; do
     p=${p%$'\r'}; [[ -z $p || $p == '#'* ]] && continue
     [[ $p == /* && $p != / && $p == "$(realpath -ms -- "$p")" ]] || die "Нужен нормализованный абсолютный путь без завершающего /: $p"
@@ -331,11 +361,13 @@ run() {
   for i in "${!files[@]}"; do
     f=${files[i]}; log "[3/3] Telegram | часть $((i+1))/${#files[@]}"
     for try in 1 2 3; do
-      reply=$(tg sendDocument "${target[@]}" --form-string "caption=${f##*/} | $((i+1))/${#files[@]} | SHA256 всего: $sum" -F "document=@$f") || reply='{}'
-      if id=$(jq -er 'select(.ok == true) | .result.message_id | numbers' <<< "$reply" 2>/dev/null) && [[ $id =~ ^[1-9][0-9]*$ ]]; then break; fi
-      if (( try == 3 )); then
-        if [[ -n $ids ]]; then printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHAT_ID" "$ids" "$name" >> "$DATA/manual.tsv"; fi
-        die "Не отправлена часть $((i+1)); проверьте журнал manual.tsv и чат"
+      if send_request sendDocument --form-string "caption=${f##*/} | $((i+1))/${#files[@]} | SHA256 всего: $sum" -F "document=@$f"; then break; fi
+      if (( !retryable || try == 3 )); then
+        if [[ -n $ids ]]; then
+          printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHAT_ID" "$ids" "$name" >> "$DATA/manual.tsv"
+          log "Ранее отправленные части записаны в $DATA/manual.tsv"
+        fi
+        die "Нет подтверждения отправки части $((i+1))/${#files[@]}. Проверьте чат перед повтором."
       fi
       delay=$(jq -r '.parameters.retry_after // empty' <<< "$reply" 2>/dev/null) || delay=
       [[ $delay =~ ^[1-9][0-9]{0,3}$ ]] || delay=$((try*5))
@@ -421,58 +453,72 @@ cell() {
   printf -v frame '%s\033[%d;%dH%s%s%s\033[0m' "$frame" "$1" "$2" "${5:-}" "$text" "$pad"
 }
 draw_menu() {
+  local LC_ALL=C.UTF-8
   local rows cols frame=$'\e[?25l\e[H\e[2J' bar i y style marker start=0
   read -r rows cols < <(stty size) || { rows=24; cols=80; }
   if (( rows < 8 || cols < 24 )); then
     printf '%sУвеличьте окно (24x8)' "$frame"; return
   fi
-  local w=$((cols-4)) h=$((rows-6)) left right x=3
-  left=$w
-  if (( w >= 72 && h >= 12 )); then left=$((w*2/5)); ((left>=30)) || left=30; fi
-  right=$((w-left-4))
-  printf -v bar '%*s' "$w" ''; bar=${bar// /─}
-  cell 1 3 'DDBACKUP' "$w" "$CYAN"
-  if (( w >= 36 )); then cell 1 $((cols-26)) "$server" 25; fi
-  cell 2 3 "$bar" "$w" "$CYAN"
-  cell 3 3 "ДЕЙСТВИЯ   $((pos+1))/${#labels[@]}" "$left" "$CYAN"
+  local w=$((cols-4)) n=$((rows-19)) h text len
+  local dim=${GREEN:+$'\e[90m'} bold=${GREEN:+$'\e[1m'}
+  local names=('Отправка' 'Расписание' 'Telegram' 'Шифрование' 'Диск сервера' 'Прокси')
+  local values=("$last" "$active" "$config" "$encryption" "$disk" "$route")
+  (( w <= 62 )) || w=62
+  (( n <= 6 )) || n=6
+  printf -v bar '%*s' "$((w-2))" ''; bar=${bar// /─}
+  if (( n>0 && w>=38 )); then
+    cell 1 3 "╭${bar}╮" "$w" "$GREEN"
+    cell 2 3 '│  DDBACKUP' 11 "$GREEN"
+    cell 2 16 "$server" "$((w-15))" "$dim"
+    cell 2 "$((w+2))" '│' 1 "$GREEN"
+    cell 3 3 "├${bar}┤" "$w" "$GREEN"
+    for ((i=0;i<n;i++)); do
+      y=$((4+i))
+      cell "$y" 3 '│' 1 "$GREEN"
+      cell "$y" 6 "${names[i]}" 14 "$dim"
+      cell "$y" 20 "${values[i]}" "$((w-19))" "$bold"
+      cell "$y" "$((w+2))" '│' 1 "$GREEN"
+    done
+    cell "$((y+1))" 3 "╰${bar}╯" "$w" "$GREEN"
+    y=$((y+3))
+  else
+    cell 1 3 "DDBACKUP  $server" "$w" "$GREEN"; y=3
+  fi
+  h=$((rows-y-1))
   if (( pos >= h )); then start=$((pos-h+1)); fi
   for ((i=start; i<${#labels[@]} && i<start+h; i++)); do
-    y=$((4+i-start)); style=; marker=' '
-    if (( i == pos )); then style=$'\e[7m'; marker='›'; fi
-    cell "$y" 3 "$marker ${keys:i:1}  ${labels[i]}" "$left" "$style"
+    if (( h>=15 && (i==3 || i==9 || i==11) )); then ((++y)); fi
+    case $i in 0|1|2) style=$GREEN ;; 9) style=${GREEN:+$'\e[33m'} ;; 10) style=$RED ;; *) style= ;; esac
+    if (( i == pos )); then cell "$y" 3 '▸' 1 "$GREEN"; style=${GREEN:+$'\e[1;97;42m'}; fi
+    text=" ${keys:i:1}. ${labels[i]} "; len=${#text}
+    (( len <= w-2 )) || len=$((w-2))
+    cell "$y" 5 "$text" "$len" "$style"; ((++y))
   done
-  if (( right > 0 )); then
-    x=$((left+7))
-    for ((y=3; y<rows-2; y++)); do cell "$y" "$((x-2))" '│' 1 "$CYAN"; done
-    cell 3 "$x" 'СОСТОЯНИЕ' "$right" "$CYAN"
-    cell 5 "$x" "Таймер     $active" "$right"
-    cell 6 "$x" "Отправка   $last" "$right"
-    cell 7 "$x" "Настройки  $config" "$right"
-    cell 9 "$x" "${bar:0:right}" "$right" "$CYAN"
-    cell 11 "$x" "${labels[pos]}" "$right" "$CYAN"
-    cell 13 "$x" "${hints[pos]}" "$right"
-  fi
-  cell "$((rows-2))" 3 "$bar" "$w" "$CYAN"
-  if (( w >= 48 )); then
-    cell "$((rows-1))" 3 '↑ ↓  Выбор    Enter  Открыть    q  Выход' "$w"
-  else cell "$((rows-1))" 3 '↑↓  Enter  q: выход' "$w"; fi
+  cell "$((rows-1))" 3 '↑↓  Enter  q: выход   ·   Выбор по номеру   ·   ddbackup' "$w" "$dim"
   printf '%s' "$frame"
 }
 menu() {
   [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]] || { usage; return; }
   local c f k out action args seq pos=0 dirty=1 server active last config stamp
-  local keys=127534689ux0
-  local labels=('Отправить в Telegram' 'Сохранить локально' 'Расшифровать архив' 'Проверить Telegram' 'Настройки' 'Пути и исключения' 'Расписание' 'Статус' 'Журнал' 'Обновить' 'Удалить ddbackup' 'Выход')
-  local hints=('Создать и отправить копию' 'Оставить архив на сервере' 'Открыть .enc или его часть' 'Отправить тестовое сообщение' 'Бот, прокси и параметры архива' 'Изменить состав копии' 'Управление таймером systemd' 'Проверить ключ и список путей' 'Последние 40 строк журнала' 'Загрузить скрипт из репозитория' 'Сохранить ключ и данные' 'Вернуться в терминал')
+  local keys=123456789ux0 disk encryption route choice
+  local labels=('Отправить в Telegram' 'Сохранить локально' 'Расшифровать архив' 'Что копировать' 'Проверить Telegram' 'Расписание' 'Настройки' 'Статус' 'Журнал' 'Обновить скрипт' 'Удалить ddbackup' 'Выход')
   server=$(hostname)
-  [[ -f $CONF ]] || pos=4
+  [[ -f $CONF ]] || pos=6
   trap 'leave_screen; cleanup' EXIT
   trap 'dirty=1' WINCH
   printf '\033[?1049h'
   while :; do
     active='выключен'; last='ещё не было'; config='не заданы'
     if systemctl is-active --quiet ddbackup.timer 2>/dev/null; then active='активен'; fi
-    if [[ -f $CONF ]]; then config='заданы'; fi
+    config='не настроен'; route='не задан'; encryption='нет ключа'
+    disk=$(df -h / | awk 'NR==2 {print $3 " из " $2 " (" $5 ")"}') || disk='нет данных'
+    if [[ -f $CONF ]] && (load) 2>/dev/null; then
+      read_config
+      config="$CHAT_ID${THREAD_ID:+ · топик $THREAD_ID}"
+      if [[ -s $KEY_FILE ]]; then encryption='AES-256-CBC'; fi
+      if [[ $active == активен ]]; then active="ежедневно $BACKUP_TIME $(date +%Z)"; fi
+      case $PROXY_MODE in none) route='напрямую' ;; auto) route='автоматически' ;; proxy) route='всегда' ;; esac
+    fi
     if [[ -s $DATA/last_ok ]]; then stamp=$(<"$DATA/last_ok"); last=$(date -d "@$stamp" '+%d.%m.%Y %H:%M' 2>/dev/null) || last='неизвестно'; fi
     dirty=1
     while :; do
@@ -496,10 +542,10 @@ menu() {
     printf '\033[H\033[2J\033[?25h'
     title "${labels[pos]}"
     case $c in
-      1) args=(run) ;; 2) args=(run --no-send) ;; 3) args=(setup) ;; 4) args=(edit) ;; 5) args=(test) ;;
-      6) ask action '1: включить / 2: выключить / 3: состояние / 0: назад' 3
-         case $action in 1) args=(timer install);; 2) args=(timer remove);; 3) args=(timer status);; *) continue;; esac ;;
-      7) ask f 'Архив или любая часть (Enter: назад)'; [[ -n $f ]] || continue
+      1) args=(run) ;; 2) args=(run --no-send) ;; 7) args=(setup) ;; 4) args=(edit) ;; 5) args=(test) ;;
+      6) pick 'Расписание' 1234 0 "$active" 'Изменить настройки' 'Включить таймер' 'Выключить таймер' 'Состояние таймера'
+         case $choice in 1) args=(setup);; 2) args=(timer install);; 3) args=(timer remove);; 4) args=(timer status);; *) continue;; esac ;;
+      3) ask f 'Архив или любая часть (Enter: назад)'; [[ -n $f ]] || continue
          ask k 'Ключ' "$ETC/key"; ask out 'Выход (Enter: рядом с архивом)'; args=(decrypt "$f" "$k" "$out") ;;
       8) args=(status) ;; 9) args=(logs) ;;
       u) yesno 'Заменить установленный скрипт версией из сети?' || continue; args=(update) ;;
