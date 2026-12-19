@@ -77,25 +77,106 @@ validate() {
   fi
 }
 load() { read_config; validate; }
+pick() {
+  local heading=$1 shortcuts=$2 index=$3 note=$4 key seq i prefix
+  shift 4
+  local options=("$@")
+  while :; do
+    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
+    title "$heading"
+    printf '  %s\n\n' "$note"
+    for i in "${!options[@]}"; do
+      prefix='  '
+      if (( i == index )); then prefix="${CYAN}› "; fi
+      printf '  %s%s  %s%s\n' "$prefix" "${shortcuts:i:1}" "${options[i]}" "$RESET"
+    done
+    printf '\n  ↑ ↓  Выбор    Enter  Принять    0  Назад\n'
+    if [[ -t 0 ]]; then IFS= read -rsn1 key || exit 1; else IFS= read -r key || exit 1; fi
+    if [[ $key == $'\e' ]]; then
+      IFS= read -rsn2 -t 0.2 seq || continue
+      case $seq in '[A'|OA) key=k ;; '[B'|OB) key=j ;; *) continue ;; esac
+    fi
+    case $key in
+      k) index=$(( (index+$#-1)%$# )) ;;
+      j) index=$(( (index+1)%$# )) ;;
+      q|0) choice=0; return ;;
+      '') choice=${shortcuts:index:1}; return ;;
+      ?) if [[ ${shortcuts:0:$#} == *"$key"* ]]; then choice=$key; return; fi ;;
+    esac
+  done
+}
+choose_value() {
+  local field=$1 heading=$2 example=$3 note=$4 n=-1 i value choice pattern
+  shift 4
+  local values=("$@")
+  case $field in
+    BACKUP_TIME) pattern='^([01][0-9]|2[0-3]):[0-5][0-9]$' ;;
+    RETENTION_DAYS) pattern='^[1-9][0-9]{0,3}$' ;;
+    CHUNK_MB) pattern='^([1-9]|[1-3][0-9]|4[0-7])$' ;;
+  esac
+  for i in "${!values[@]}"; do
+    if [[ ${values[i]} == "${!field}" ]]; then n=$i; fi
+  done
+  if (( n < 0 )); then n=${#values[@]}; values+=("${!field}"); fi
+  while :; do
+    pick "$heading" 123456789 "$n" "$note" "${values[@]}" "Своё значение (например, $example)"
+    if [[ $choice == 0 ]]; then return; fi
+    if (( choice > ${#values[@]} )); then
+      ask value "Введите значение, например $example (Enter: назад)"
+      [[ -n $value ]] || continue
+    else value=${values[choice-1]}; fi
+    if [[ $value =~ $pattern ]]; then
+      printf -v "$field" '%s' "$value"; return
+    fi
+    ask value "Неверное значение. Пример: $example. Enter для повторного выбора"
+  done
+}
+choose_time() {
+  choose_value BACKUP_TIME 'Время бэкапа' 03:30 "Время сервера: $(date '+%H:%M %Z'). Сейчас выбрано: $BACKUP_TIME" 00:00 02:00 04:00 06:00 12:00 18:00 23:00
+}
 setup() {
-  lock; require openssl
-  mkdir -p "$ETC" "$DATA"; chmod 700 "$ETC" "$DATA"
-  if [[ -f $CONF ]]; then read_config; fi
-  title '01  Telegram'
-  ask BOT_TOKEN 'Токен бота (скрыт)' "$BOT_TOKEN" secret
-  ask CHAT_ID 'ID чата или @канал' "$CHAT_ID"
-  ask THREAD_ID 'Топик (минус: сбросить)' "$THREAD_ID"
-  if [[ $THREAD_ID == - ]]; then THREAD_ID=; fi
-  ask HOST_LABEL 'Метка сервера' "$HOST_LABEL"
-  title '02  Подключение'
-  ask PROXY_MODE 'none: напрямую / auto: резерв / proxy: всегда' "$PROXY_MODE"
-  if [[ $PROXY_MODE != none ]]; then ask PROXY_URL 'URL прокси, например socks5h://127.0.0.1:1080' "$PROXY_URL" secret; fi
-  title '03  Расписание и архив'
-  ask BACKUP_TIME 'Время сервера, ЧЧ:ММ' "$BACKUP_TIME"
-  echo 'Telegram обычно не удаляет сообщения старше 48 ч. Для длительного хранения настройте автоудаление в чате.'
-  ask RETENTION_DAYS 'Через сколько дней пытаться удалить' "$RETENTION_DAYS"
-  ask CHUNK_MB 'Размер части (1..47 МиБ)' "$CHUNK_MB"
+  local choice original= old_time=$BACKUP_TIME selected=0 mode pm pause notice='Изменения применятся только после сохранения.'
+  require openssl
+  if [[ -f $CONF ]]; then
+    original=$(sha256sum "$CONF"); read_config; old_time=$BACKUP_TIME
+  else
+    title 'Быстрый старт'
+    ask BOT_TOKEN 'Токен от BotFather (скрыт)' '' secret
+    ask CHAT_ID 'Чат, например -1001234567890 или @my_channel'
+    if (validate); then choose_time; selected=8; else ask pause 'Enter для исправления в настройках'; fi
+  fi
+  while :; do
+    case $PROXY_MODE in none) mode='напрямую'; pm=0 ;; auto) mode='автоматически'; pm=1 ;; *) mode='всегда'; pm=2 ;; esac
+    pick 'Настройки' 12345678s "$selected" "$notice" \
+      "Время бэкапа     $BACKUP_TIME" "Чат              ${CHAT_ID:-не задан}" \
+      "Топик            ${THREAD_ID:-без топика}" "Метка сервера    $HOST_LABEL" \
+      "Прокси           $mode" "Срок хранения    $RETENTION_DAYS дн." \
+      "Размер части     $CHUNK_MB МиБ" 'Токен бота       скрыт' 'Сохранить и выйти'
+    case $choice in
+      0) echo 'Изменения не сохранены.'; return ;;
+      s) if (validate); then break; fi; ask pause 'Enter для исправления'; continue ;;
+    esac
+    selected=$((choice-1))
+    case $choice in
+      1) choose_time ;;
+      2) ask CHAT_ID 'Чат, например -1001234567890 или @my_channel' "$CHAT_ID" ;;
+      3) ask THREAD_ID 'ID топика, например 42 (минус: отключить)' "$THREAD_ID"
+         if [[ $THREAD_ID == - ]]; then THREAD_ID=; fi ;;
+      4) ask HOST_LABEL 'Метка, например de-01' "$HOST_LABEL" ;;
+      5) pick 'Прокси' 123 "$pm" 'Для Telegram' 'Напрямую' 'Автоматически при сбое' 'Всегда через прокси'
+         case $choice in 0) continue ;; 1) PROXY_MODE=none ;; 2) PROXY_MODE=auto ;; 3) PROXY_MODE=proxy ;; esac
+         if [[ $PROXY_MODE != none ]]; then ask PROXY_URL 'URL, например socks5h://127.0.0.1:1080' "$PROXY_URL" secret; fi ;;
+      6) choose_value RETENTION_DAYS 'Срок хранения, дней' 10 'После 48 ч бот не удалит сообщения. Используйте автоудаление чата.' 1 3 7 14 30 ;;
+      7) choose_value CHUNK_MB 'Размер части, МиБ' 32 'От 1 до 47 МиБ' 10 20 30 40 45 47 ;;
+      8) ask BOT_TOKEN 'Токен от BotFather (скрыт)' "$BOT_TOKEN" secret ;;
+    esac
+  done
   validate
+  lock
+  local current=
+  if [[ -f $CONF ]]; then current=$(sha256sum "$CONF"); fi
+  [[ $current == "$original" ]] || die 'Настройки изменились в другом сеансе. Откройте их заново.'
+  mkdir -p "$ETC" "$DATA"; chmod 700 "$ETC" "$DATA"
   if [[ ! -s $KEY_FILE ]]; then
     [[ ! -e $KEY_FILE && ! -L $KEY_FILE ]] || die 'Пустой или повреждённый ключ, восстановите его вручную'
     if [[ -f $CONF ]]; then yesno 'Старый ключ отсутствует! Создать новый только для будущих копий?' || exit 1; fi
@@ -110,8 +191,12 @@ setup() {
   mv -fT "$TMP" "$CONF"; TMP=
   printf 'Настройки записаны. Храните отдельную защищённую копию ключа %s вне сервера!\n' "$KEY_FILE"
   printf 'Проверьте пути: %s\n' "$PATHS"
-  if yesno 'Проверить Telegram?'; then test_message; fi
-  if yesno 'Установить или обновить таймер?'; then timer install; else echo 'Расписание systemd не изменено.'; fi
+  if [[ -z $original ]]; then
+    if yesno 'Включить ежедневный бэкап?'; then timer install; fi
+  elif [[ $old_time != "$BACKUP_TIME" ]]; then
+    if systemctl is-enabled --quiet ddbackup.timer 2>/dev/null; then timer install
+    else echo 'Таймер не включён. Для применения: ddbackup timer install'; fi
+  fi
 }
 
 proxy=
