@@ -17,7 +17,7 @@ STATE=$STATE_DIR/sent.tsv      # epoch \t chat_id \t id1,id2 \t имя
 LAST_OK=$STATE_DIR/last_ok
 LOCK=${DDB_LOCK:-/run/ddbackup.lock}
 SELF=/usr/local/bin/ddbackup
-SCRIPT_URL=${DDB_URL:-https://raw.githubusercontent.com/dd-devgroup/ddbackup/refs/heads/main/ddbackup.sh}
+SCRIPT_URL=${DDB_URL:-https://raw.githubusercontent.com/dd-devgroup/ddbackup/main/ddbackup.sh}
 
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG" >&2; }
 die() { log "ERROR: $*"; exit 1; }
