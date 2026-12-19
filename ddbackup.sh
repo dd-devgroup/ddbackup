@@ -44,7 +44,7 @@ ask() {
   if ((${#opts[@]})); then printf '\n' >&2; fi
   printf -v "$1" '%s' "${val:-${3:-}}"
 }
-yesno() { local a; ask a "$1 (д/н)" н; [[ ${a,,} =~ ^(д|да|y|yes)$ ]]; }
+yesno() { local a; ask a "$1 (y/n)" n; [[ ${a,,} =~ ^(y|yes)$ ]]; }
 
 fields=(BOT_TOKEN CHAT_ID THREAD_ID HOST_LABEL PROXY_MODE PROXY_URL BACKUP_TIME RETENTION_DAYS CHUNK_MB KEY_FILE TARGET REMOTES)
 TARGET=telegram REMOTES=
@@ -159,7 +159,6 @@ destination() {
 }
 setup() {
   local choice original= old_time=$BACKUP_TIME selected=0 mode pm pause notice='Изменения применятся только после сохранения.'
-  require openssl
   if [[ -f $CONF ]]; then
     original=$(sha256sum "$CONF"); read_config; old_time=$BACKUP_TIME
   else
@@ -197,19 +196,13 @@ setup() {
   if [[ -f $CONF ]]; then current=$(sha256sum "$CONF"); fi
   [[ $current == "$original" ]] || die 'Настройки изменились в другом сеансе. Откройте их заново.'
   mkdir -p "$ETC" "$DATA"; chmod 700 "$ETC" "$DATA"
-  if [[ ! -s $KEY_FILE ]]; then
-    [[ ! -e $KEY_FILE && ! -L $KEY_FILE ]] || die 'Пустой или повреждённый ключ, восстановите его вручную'
-    if [[ -f $CONF ]]; then yesno 'Старый ключ отсутствует! Создать новый только для будущих копий?' || exit 1; fi
-    (set -C; openssl rand -base64 33 > "$KEY_FILE")
-  fi
-  chmod 600 "$KEY_FILE"
   [[ -f $PATHS ]] || printf '%s\n' '# Абсолютные пути, по одному в строке' '# /var/www' > "$PATHS"
   [[ -f $EXCL ]] || printf '%s\n' '# Шаблоны GNU tar' '*.log' node_modules .git > "$EXCL"
   TMP=$(mktemp "$CONF.XXXXXX")
   local k
   for k in "${fields[@]}"; do printf '%s=%q\n' "$k" "${!k}"; done > "$TMP"
   mv -fT "$TMP" "$CONF"; TMP=
-  printf 'Настройки записаны. Храните отдельную защищённую копию ключа %s вне сервера!\n' "$KEY_FILE"
+  printf 'Настройки записаны. Архивы tar.gz создаются без шифрования.\n'
   printf 'Укажите пути через ddbackup edit: %s\n' "$PATHS"
   if [[ -z $original ]]; then
     if yesno 'Включить ежедневный бэкап?'; then timer install; fi
@@ -305,10 +298,14 @@ send_request() {
   fi
   return 1
 }
+tg_card() {
+  printf '<b>ddbackup</b>  #%s\n──────────────\n<b>%s</b>\n' "$1" "$2"
+  printf '• <b>Сервер:</b> <code>%s</code>\n• <b>Дата:</b> %s\n' "$HOST_LABEL" "$(date '+%d.%m.%Y %H:%M %Z')"
+}
 test_message() {
   local reply id retryable
   connect
-  send_request sendMessage --form-string "text=ddbackup | $HOST_LABEL | $(date -Is)" || die 'Нет подтверждения тестового сообщения'
+  send_request sendMessage --form-string parse_mode=HTML --form-string "text=$(tg_card backup_test 'Проверка отправки в Telegram')" || die 'Нет подтверждения тестового сообщения'
   if [[ -n $proxy ]]; then log 'Тестовое сообщение доставлено через прокси'; else log 'Тестовое сообщение доставлено напрямую'; fi
 }
 prune() {
@@ -348,8 +345,7 @@ snapshot() {
 cipher=(-aes-256-cbc -pbkdf2 -iter 200000)
 run() {
   [[ $# == 0 || ( $# == 1 && $1 == --no-send ) ]] || die 'run [--no-send]'
-  lock; load; require openssl tar gzip sha256sum
-  [[ -f $KEY_FILE && -s $KEY_FILE ]] || die 'Ключ отсутствует'
+  lock; load; require tar gzip sha256sum
   [[ -f $PATHS && -f $EXCL ]] || die 'Нет списка путей или исключений'
   mkdir -p "$DATA"; chmod 700 "$DATA"
   WORK=$(mktemp -d /var/tmp/ddbackup.XXXXXXXX)
@@ -367,9 +363,9 @@ run() {
   for p in "$WORK" "$DATA" "$KEY_FILE" "$CONF" "$LOG"; do excl+=(--exclude="${p#/}"); done
   log "[1/3] Системный снимок и ${#incl[@]} путей"
   snapshot
-  name="$HOST_LABEL-$(date +%Y%m%d-%H%M%S)-${WORK##*.}.tar.gz.enc"; arch=$WORK/$name
-  log '[2/3] Сжатие и шифрование'
-  tar -czf - "${excl[@]}" -C / "${incl[@]}" -C "$WORK" _system | openssl enc "${cipher[@]}" -salt -pass "file:$KEY_FILE" -out "$arch"
+  name="$HOST_LABEL-$(date +%Y%m%d-%H%M%S)-${WORK##*.}.tar.gz"; arch=$WORK/$name
+  log '[2/3] Сжатие в tar.gz'
+  tar -czf "$arch" "${excl[@]}" -C / "${incl[@]}" -C "$WORK" _system
   size=$(stat -c %s "$arch"); sum=$(sha256sum "$arch"); sum=${sum%% *}
   log "$name | $size байт | SHA256 $sum"
   if [[ ${1:-} == --no-send || $TARGET == local ]]; then
@@ -393,10 +389,16 @@ run() {
     split -b "${CHUNK_MB}M" -d -a 4 "$arch" "$arch.part"
     files=("$arch".part*)
   fi
+  local card caption
+  card=$(tg_card backup_success 'Резервная копия создана')
+  card+=$(printf '\n• <b>Размер архива:</b> %s' "$(numfmt --to=iec-i --suffix=B "$size" || printf '%s байт' "$size")")
   for i in "${!files[@]}"; do
     f=${files[i]}; log "[3/3] Telegram | часть $((i+1))/${#files[@]}"
+    caption=$card
+    if (( ${#files[@]} > 1 )); then caption+=$'\n'"• <b>Часть:</b> $((i+1)) из ${#files[@]}"; fi
+    caption+=$'\n\n<b>SHA-256 всего архива</b>\n'"<code>$sum</code>"
     for try in 1 2 3; do
-      if send_request sendDocument --form-string "caption=${f##*/} | $((i+1))/${#files[@]} | SHA256 всего: $sum" -F "document=@$f"; then break; fi
+      if send_request sendDocument --form-string parse_mode=HTML --form-string "caption=$caption" -F "document=@$f"; then break; fi
       if (( !retryable || try == 3 )); then
         if [[ -n $ids ]]; then
           printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CHAT_ID" "$ids" "$name" >> "$DATA/manual.tsv"
@@ -414,6 +416,7 @@ run() {
   date +%s > "$DATA/last_ok"; log 'Все части доставлены'; prune
 }
 decrypt() {
+  require openssl
   local src=${1:-} key=${2:-$ETC/key} out=${3:-} base parts=()
   [[ -f $src && -s $key ]] || die 'decrypt файл.enc[.part0000] [ключ] [выход.tar.gz]'
   base=$src; parts=("$src")
@@ -457,7 +460,7 @@ status() {
   dashboard; load
   printf '  %s | %s | %s\n' "$HOST_LABEL" "$BACKUP_TIME" "$TARGET"
   if [[ $TARGET == telegram ]]; then printf '  Прокси: %s | %s МиБ | удаление через %s дн. (лимит Telegram: 48 ч)\n' "$PROXY_MODE" "$CHUNK_MB" "$RETENTION_DAYS"; fi
-  if [[ -s $KEY_FILE ]]; then echo '  Ключ: есть'; else echo '  Ключ: отсутствует!'; fi
+  echo '  Формат: tar.gz без шифрования'
   if [[ -f $STATE ]]; then printf '  В учёте: %s\n' "$(wc -l < "$STATE")"; fi
   if [[ -s $DATA/manual.tsv ]]; then printf '  Проверьте вручную: %s/manual.tsv\n' "$DATA"; fi
   systemctl list-timers ddbackup.timer --no-pager 2>/dev/null || :
@@ -477,14 +480,19 @@ restore() {
   local src=${1:-} dest=${2:-} key=${3:-} scope=${4:-all} choice opts=()
   (( $# <= 4 )) || die 'Слишком много аргументов restore'
   if [[ -z $src ]]; then
-    if [[ -d $DATA/out ]]; then find "$DATA/out" -maxdepth 1 -type f -name '*.enc' -print; fi
+    if [[ -d $DATA/out ]]; then find "$DATA/out" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.enc' \) -print; fi
     ask src 'Путь к доверенному архиву или части (Enter: назад)'
     [[ -n $src ]] || return 0
     ask dest 'Новый каталог' "$DATA/restore-$(date +%Y%m%d-%H%M%S)"
-    if [[ -f $CONF ]]; then read_config; fi
-    ask key 'Ключ' "$KEY_FILE"
+    if [[ $src == *.enc || $src == *.enc.part* ]]; then
+      if [[ -f $CONF ]]; then read_config; fi
+      ask key 'Ключ' "$KEY_FILE"
+    fi
     pick 'Восстановление' 123 0 "$dest" 'Всё' 'Только файлы' 'Только системный снимок'
     case $choice in 0) return 0 ;; 2) scope=files ;; 3) scope=system ;; esac
+  elif [[ $src == *.tar.gz || $src == *.tar.gz.part* ]]; then
+    (( $# <= 3 )) || die 'restore архив.tar.gz новый_каталог [all|files|system]'
+    scope=${3:-all}
   fi
   case $scope in
     all) : ;; files) opts=(--anchored --exclude=_system) ;; system) opts=(_system) ;;
@@ -492,10 +500,21 @@ restore() {
   esac
   [[ -n $dest && ! -e $dest && ! -L $dest ]] || die 'Укажите новый каталог восстановления'
   lock
-  WORK=$(mktemp -d /var/tmp/ddbackup.XXXXXXXX)
-  decrypt "$src" "$key" "$WORK/archive.tar.gz"
+  [[ -f $src ]] || die 'Архив не найден'
+  local archive=$src base
+  if [[ $src != *.tar.gz ]]; then
+    WORK=$(mktemp -d /var/tmp/ddbackup.XXXXXXXX)
+    archive=$WORK/archive.tar.gz
+    if [[ $src =~ ^(.+\.tar\.gz)\.part[0-9]{4}$ ]]; then
+      base=${BASH_REMATCH[1]}
+      cat -- "$base".part[0-9][0-9][0-9][0-9] > "$archive"
+    else
+      decrypt "$src" "$key" "$archive"
+    fi
+  fi
+  tar -tzf "$archive" >/dev/null
   mkdir -m 700 -- "$dest"
-  tar -xzf "$WORK/archive.tar.gz" --no-same-owner --no-same-permissions -C "$dest" "${opts[@]}"
+  tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$dest" "${opts[@]}"
   log "Восстановлено ($scope): $dest"
 }
 test_target() {
@@ -513,6 +532,7 @@ test_target() {
 }
 usage() {
   title 'Справка'
+  printf '%s\n' '  ddbackup restore [архив.tar.gz[.part0000] новый_каталог [all|files|system]]'
   printf '%s\n' '  ddbackup backup                  по настройкам: локально, Telegram или S3' '  ddbackup target                  выбор назначения' '  ddbackup restore [архив.enc новый_каталог [ключ [all|files|system]]]'
   printf '%s\n' '  ddbackup                         интерактивная панель' '  ddbackup setup | edit | status | logs | test' '  ddbackup run [--no-send]         отправить или оставить локально' '  ddbackup timer install|remove|status' '  ddbackup decrypt файл.enc[.part0000] [ключ] [выход.tar.gz]' '  ddbackup install | update | uninstall'
 }
@@ -536,8 +556,8 @@ draw_menu() {
   fi
   local w=$((cols-4)) n=$((rows-19)) h text len
   local dim=${GREEN:+$'\e[90m'} bold=${GREEN:+$'\e[1m'}
-  local names=('Копия' 'Расписание' 'Назначение' 'Шифрование' 'Диск сервера' 'Прокси')
-  local values=("$last" "$active" "$config" "$encryption" "$disk" "$route")
+  local names=('Копия' 'Расписание' 'Назначение' 'Формат' 'Диск сервера' 'Прокси')
+  local values=("$last" "$active" "$config" 'tar.gz' "$disk" "$route")
   (( w <= 62 )) || w=62
   (( n <= 6 )) || n=6
   printf -v bar '%*s' "$((w-2))" ''; bar=${bar// /─}
@@ -575,7 +595,7 @@ draw_menu() {
 menu() {
   [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]] || { usage; return; }
   local c f k out action args seq pos=0 dirty=1 server active last config stamp
-  local keys=123456789dux0 disk encryption route choice
+  local keys=123456789dux0 disk route choice
   local labels=('Создать резервную копию' 'Восстановить из копии' 'Что копировать' 'Куда сохранять' 'Расписание и хранение' 'Настройки' 'Журнал' 'Проверить назначение' 'Статус' 'Расшифровать архив' 'Обновить скрипт' 'Удалить ddbackup' 'Выход')
   server=$(hostname)
   trap 'leave_screen; cleanup' EXIT
@@ -584,12 +604,11 @@ menu() {
   while :; do
     active='выключен'; last='ещё не было'; config='не заданы'
     if systemctl is-active --quiet ddbackup.timer 2>/dev/null; then active='активен'; fi
-    config='не настроен'; route='не задан'; encryption='нет ключа'
+    config='не настроен'; route='не задан'
     disk=$(df -h / | awk 'NR==2 {print $3 " из " $2 " (" $5 ")"}') || disk='нет данных'
     if [[ -f $CONF ]] && (load) 2>/dev/null; then
       read_config
       case $TARGET in local) config="Локально: $DATA/out" ;; s3) config="S3: $REMOTES" ;; telegram) config="Telegram: $CHAT_ID${THREAD_ID:+ · топик $THREAD_ID}" ;; esac
-      if [[ -s $KEY_FILE ]]; then encryption='AES-256-CBC'; fi
       if [[ $active == активен ]]; then active="ежедневно $BACKUP_TIME $(date +%Z)"; fi
       case $PROXY_MODE in none) route='напрямую' ;; auto) route='автоматически' ;; proxy) route='всегда' ;; esac
     fi
