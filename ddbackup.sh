@@ -46,7 +46,8 @@ ask() {
 }
 yesno() { local a; ask a "$1 (д/н)" н; [[ ${a,,} =~ ^(д|да|y|yes)$ ]]; }
 
-fields=(BOT_TOKEN CHAT_ID THREAD_ID HOST_LABEL PROXY_MODE PROXY_URL BACKUP_TIME RETENTION_DAYS CHUNK_MB KEY_FILE)
+fields=(BOT_TOKEN CHAT_ID THREAD_ID HOST_LABEL PROXY_MODE PROXY_URL BACKUP_TIME RETENTION_DAYS CHUNK_MB KEY_FILE TARGET REMOTES)
+TARGET=telegram REMOTES=
 BOT_TOKEN= CHAT_ID= THREAD_ID= HOST_LABEL=$(hostname) PROXY_MODE=none PROXY_URL=
 BACKUP_TIME=04:00 RETENTION_DAYS=7 CHUNK_MB=45 KEY_FILE=$ETC/key
 read_config() {
@@ -62,10 +63,18 @@ read_config() {
     printf -v "$k" '%s' "${v//\\/}"
   done < "$CONF"
 }
-validate() {
+validate_tg() {
   [[ $BOT_TOKEN =~ ^[0-9]+:[a-zA-Z0-9_-]+$ ]] || die 'Неверный формат токена'
   [[ $CHAT_ID =~ ^(-?[1-9][0-9]*|@[A-Za-z0-9_]+)$ ]] || die 'Неверный chat_id'
   [[ -z $THREAD_ID || $THREAD_ID =~ ^[1-9][0-9]*$ ]] || die 'Неверный ID топика'
+}
+validate() {
+  case $TARGET in
+    telegram) validate_tg ;;
+    local) : ;;
+    s3) [[ $REMOTES =~ ^[a-zA-Z0-9_-]+:[a-zA-Z0-9._/-]+(,[a-zA-Z0-9_-]+:[a-zA-Z0-9._/-]+){0,4}$ && $REMOTES != *..* && $REMOTES != *:/* ]] || die 'Укажите 1..5 адресов remote:bucket/path через запятую' ;;
+    *) die 'Неизвестное назначение' ;;
+  esac
   [[ $HOST_LABEL =~ ^[[:alnum:]_][[:alnum:]_.-]{0,79}$ ]] || die 'Метка: буквы, цифры, точка, дефис, подчёркивание'
   [[ $BACKUP_TIME =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die 'Ожидается время 00:00..23:59'
   [[ $CHUNK_MB =~ ^([1-9]|[1-3][0-9]|4[0-7])$ ]] || die 'Размер части: 1..47 МиБ'
@@ -134,24 +143,36 @@ choose_value() {
 choose_time() {
   choose_value BACKUP_TIME 'Время бэкапа' 03:30 "Время сервера: $(date '+%H:%M %Z'). Сейчас выбрано: $BACKUP_TIME" 00:00 02:00 04:00 06:00 12:00 18:00 23:00
 }
+destination() {
+  local choice
+  pick 'Куда сохранять' 123 0 "Сейчас: $TARGET" 'Локально' 'Telegram' 'S3 через rclone'
+  case $choice in
+    0) return 1 ;;
+    1) TARGET=local ;;
+    2) TARGET=telegram
+       ask BOT_TOKEN 'Токен от BotFather' "$BOT_TOKEN" secret
+       ask CHAT_ID 'Чат, например -1001234567890' "$CHAT_ID" ;;
+    3) TARGET=s3
+       echo 'Настройте S3 через sudo rclone config. До 5 адресов через запятую.'
+       ask REMOTES 'remote:bucket/ddbackup' "$REMOTES" ;;
+  esac
+}
 setup() {
   local choice original= old_time=$BACKUP_TIME selected=0 mode pm pause notice='Изменения применятся только после сохранения.'
   require openssl
   if [[ -f $CONF ]]; then
     original=$(sha256sum "$CONF"); read_config; old_time=$BACKUP_TIME
   else
-    title 'Быстрый старт'
-    ask BOT_TOKEN 'Токен от BotFather (скрыт)' '' secret
-    ask CHAT_ID 'Чат, например -1001234567890 или @my_channel'
-    if (validate); then choose_time; selected=8; else ask pause 'Enter для исправления в настройках'; fi
+    TARGET=local
   fi
+  if [[ -z $original || ${1:-} == target ]]; then destination || return 0; selected=9; fi
   while :; do
     case $PROXY_MODE in none) mode='напрямую'; pm=0 ;; auto) mode='автоматически'; pm=1 ;; *) mode='всегда'; pm=2 ;; esac
-    pick 'Настройки' 12345678s "$selected" "$notice" \
+    pick 'Настройки' 123456789s "$selected" "$notice" \
       "Время бэкапа     $BACKUP_TIME" "Чат              ${CHAT_ID:-не задан}" \
       "Топик            ${THREAD_ID:-без топика}" "Метка сервера    $HOST_LABEL" \
-      "Прокси           $mode" "Срок хранения    $RETENTION_DAYS дн." \
-      "Размер части     $CHUNK_MB МиБ" 'Токен бота       скрыт' 'Сохранить и выйти'
+      "Прокси           $mode" "Удаление в Telegram через $RETENTION_DAYS дн." \
+      "Размер части     $CHUNK_MB МиБ" 'Токен бота       скрыт' "Назначение       $TARGET $REMOTES" 'Сохранить и выйти'
     case $choice in
       0) echo 'Изменения не сохранены.'; return ;;
       s) if (validate); then break; fi; ask pause 'Enter для исправления'; continue ;;
@@ -167,6 +188,7 @@ setup() {
       6) choose_value RETENTION_DAYS 'Срок хранения, дней' 10 'После 48 ч бот не удалит сообщения. Используйте автоудаление чата.' 1 3 7 14 30 ;;
       7) choose_value CHUNK_MB 'Размер части, МиБ' 32 'От 1 до 47 МиБ' 10 20 30 40 45 47 ;;
       8) ask BOT_TOKEN 'Токен от BotFather (скрыт)' "$BOT_TOKEN" secret ;;
+      9) destination || continue ;;
     esac
   done
   validate
@@ -181,14 +203,14 @@ setup() {
     (set -C; openssl rand -base64 33 > "$KEY_FILE")
   fi
   chmod 600 "$KEY_FILE"
-  [[ -f $PATHS ]] || printf '%s\n' '# Абсолютные пути' /opt/nginx /opt/remnanode /opt/ddvpn-telegram-bot /opt/rw-pair /var/www > "$PATHS"
-  [[ -f $EXCL ]] || printf '%s\n' '# Шаблоны GNU tar' /opt/ddvpn-telegram-bot/{.logs,backups} '*.log' node_modules .git > "$EXCL"
+  [[ -f $PATHS ]] || printf '%s\n' '# Абсолютные пути, по одному в строке' '# /var/www' > "$PATHS"
+  [[ -f $EXCL ]] || printf '%s\n' '# Шаблоны GNU tar' '*.log' node_modules .git > "$EXCL"
   TMP=$(mktemp "$CONF.XXXXXX")
   local k
   for k in "${fields[@]}"; do printf '%s=%q\n' "$k" "${!k}"; done > "$TMP"
   mv -fT "$TMP" "$CONF"; TMP=
   printf 'Настройки записаны. Храните отдельную защищённую копию ключа %s вне сервера!\n' "$KEY_FILE"
-  printf 'Проверьте пути: %s\n' "$PATHS"
+  printf 'Укажите пути через ddbackup edit: %s\n' "$PATHS"
   if [[ -z $original ]]; then
     if yesno 'Включить ежедневный бэкап?'; then timer install; fi
   elif [[ $old_time != "$BACKUP_TIME" ]]; then
@@ -350,8 +372,21 @@ run() {
   tar -czf - "${excl[@]}" -C / "${incl[@]}" -C "$WORK" _system | openssl enc "${cipher[@]}" -salt -pass "file:$KEY_FILE" -out "$arch"
   size=$(stat -c %s "$arch"); sum=$(sha256sum "$arch"); sum=${sum%% *}
   log "$name | $size байт | SHA256 $sum"
-  if [[ ${1:-} == --no-send ]]; then
-    mkdir -p "$DATA/out"; mv "$arch" "$DATA/out/"; log "[3/3] Локально: $DATA/out/$name"; return
+  if [[ ${1:-} == --no-send || $TARGET == local ]]; then
+    mkdir -p "$DATA/out"; mv "$arch" "$DATA/out/"; log "[3/3] Локально: $DATA/out/$name"
+    date +%s > "$DATA/last_ok"; return
+  elif [[ $TARGET == s3 ]]; then
+    local remote failed=0 destinations=()
+    IFS=, read -ra destinations <<< "$REMOTES"
+    for remote in "${destinations[@]}"; do
+      if rclone copyto --immutable "$arch" "$remote/$name"; then log "[3/3] S3: $remote/$name"
+      else failed=1; log "Ошибка S3: $remote"; fi
+    done
+    if ((failed)); then
+      mkdir -p "$DATA/out"; mv "$arch" "$DATA/out/"
+      die "Не все копии доставлены. Архив сохранён: $DATA/out/$name"
+    fi
+    date +%s > "$DATA/last_ok"; return
   fi
   connect; files=("$arch")
   if (( size > CHUNK_MB*1048576 )); then
@@ -398,7 +433,7 @@ timer() {
     install)
       load; [[ -x $SELF ]] || die 'Сначала выполните install'
       [[ $ETC == /etc/ddbackup && $DATA == /var/lib/ddbackup ]] || die 'Таймер требует стандартных каталогов'
-      printf '%s\n' '[Unit]' 'Description=ddbackup Telegram backup' 'After=network-online.target docker.service' 'Wants=network-online.target' '' '[Service]' 'Type=oneshot' "ExecStart=$SELF run" 'Nice=10' 'IOSchedulingClass=idle' > "$UNIT.service"
+      printf '%s\n' '[Unit]' 'Description=ddbackup' 'After=network-online.target docker.service' 'Wants=network-online.target' '' '[Service]' 'Type=oneshot' "ExecStart=$SELF run" 'Nice=10' 'IOSchedulingClass=idle' > "$UNIT.service"
       printf '%s\n' '[Unit]' 'Description=ddbackup daily' '' '[Timer]' "OnCalendar=*-*-* $BACKUP_TIME:00" 'Persistent=true' '' '[Install]' 'WantedBy=timers.target' > "$UNIT.timer"
       chmod 644 "$UNIT".{timer,service}
       systemctl daemon-reload; systemctl enable ddbackup.timer; systemctl restart ddbackup.timer
@@ -415,12 +450,13 @@ dashboard() {
   if [[ -s $DATA/last_ok ]]; then stamp=$(<"$DATA/last_ok"); last=$(date -d "@$stamp" '+%F %T' 2>/dev/null) || last='неизвестно'; fi
   if systemctl is-active --quiet ddbackup.timer 2>/dev/null; then active='активен'; fi
   title "$(hostname)   $(date '+%H:%M %Z')"
-  printf '  Таймер: %s   |   Telegram: %s\n' "$active" "$last"
-  if [[ ! -f $CONF ]]; then echo '  Первый запуск: выберите 3 для настройки.'; fi
+  printf '  Таймер: %s   |   Последняя копия: %s\n' "$active" "$last"
+  if [[ ! -f $CONF ]]; then echo '  Первый запуск: ddbackup setup'; fi
 }
 status() {
   dashboard; load
-  printf '  %s  |  %s  |  прокси: %s  |  %s МиБ\n  Попытка удаления: через %s дн. (лимит Telegram: 48 ч)\n' "$HOST_LABEL" "$BACKUP_TIME" "$PROXY_MODE" "$CHUNK_MB" "$RETENTION_DAYS"
+  printf '  %s | %s | %s\n' "$HOST_LABEL" "$BACKUP_TIME" "$TARGET"
+  if [[ $TARGET == telegram ]]; then printf '  Прокси: %s | %s МиБ | удаление через %s дн. (лимит Telegram: 48 ч)\n' "$PROXY_MODE" "$CHUNK_MB" "$RETENTION_DAYS"; fi
   if [[ -s $KEY_FILE ]]; then echo '  Ключ: есть'; else echo '  Ключ: отсутствует!'; fi
   if [[ -f $STATE ]]; then printf '  В учёте: %s\n' "$(wc -l < "$STATE")"; fi
   if [[ -s $DATA/manual.tsv ]]; then printf '  Проверьте вручную: %s/manual.tsv\n' "$DATA"; fi
@@ -437,39 +473,47 @@ install_script() {
   chmod 755 "$TMP"; mv -fT "$TMP" "$SELF"; TMP=
   printf 'Установлено: %s\n' "$SELF"
 }
-remnawave() {
-  local dir=/opt/rw-backup-restore rev=68cb909eb74da1c98f0a74578ea48724441a58b2
-  local sha=c0e5cae5a660f7b61829358ea4fbfe069d9efa0661699f316b487343c16282d4
-  local script=$dir/backup-restore.sh
-  case ${1:-menu} in
-    menu) set -- ;;
-    backup|restore|update|remove) [[ $# == 1 ]] || die 'Лишние аргументы rw' ;;
-    *) die 'rw [backup|restore|update|remove]' ;;
-  esac
-  if [[ ! -f $script ]]; then
-    [[ $# == 0 && -t 0 ]] || die 'Сначала настройте Remnawave: ddbackup rw'
-    title 'Remnawave Backup & Restore'
-    printf '%s\n' 'Отдельные архивы, ключи и расписание. Настройки ddbackup не переносятся.' 'Оригинальный скрипт distillium будет запущен от root и может установить зависимости.'
-    yesno 'Установить rw-backup 4.5.2 из GitHub?' || return 0
-    require curl sha256sum
-    [[ ! -L $dir ]] || die 'Каталог установки не должен быть ссылкой'
-    mkdir -p "$dir"
-    [[ $(stat -c %u "$dir") == 0 && -z $(find "$dir" -maxdepth 0 -perm /022 -print) ]] || die 'Проверьте владельца и права каталога rw-backup'
-    TMP=$(mktemp "$dir/.install.XXXXXXXX")
-    curl -q -fsS --proto '=https' -m 60 "https://raw.githubusercontent.com/distillium/remnawave-backup-restore/$rev/backup-restore.sh" -o "$TMP"
-    printf '%s  %s\n' "$sha" "$TMP" | sha256sum -c - || die 'Неверная контрольная сумма rw-backup'
-    bash -n "$TMP"
-    chmod 700 "$TMP"
-    ln -T "$TMP" "$script"
-    rm -f "$TMP"; TMP=
+restore() {
+  local src=${1:-} dest=${2:-} key=${3:-} scope=${4:-all} choice opts=()
+  (( $# <= 4 )) || die 'Слишком много аргументов restore'
+  if [[ -z $src ]]; then
+    if [[ -d $DATA/out ]]; then find "$DATA/out" -maxdepth 1 -type f -name '*.enc' -print; fi
+    ask src 'Путь к доверенному архиву или части (Enter: назад)'
+    [[ -n $src ]] || return 0
+    ask dest 'Новый каталог' "$DATA/restore-$(date +%Y%m%d-%H%M%S)"
+    if [[ -f $CONF ]]; then read_config; fi
+    ask key 'Ключ' "$KEY_FILE"
+    pick 'Восстановление' 123 0 "$dest" 'Всё' 'Только файлы' 'Только системный снимок'
+    case $choice in 0) return 0 ;; 2) scope=files ;; 3) scope=system ;; esac
   fi
-  [[ ! -L $dir && ! -L $script && $(stat -c %u "$dir" "$script") == $'0\n0' ]] || die 'Небезопасный путь rw-backup'
-  [[ -z $(find "$dir" "$script" -maxdepth 0 -perm /022 -print) ]] || die 'Небезопасные права rw-backup'
-  exec bash "$script" "$@"
+  case $scope in
+    all) : ;; files) opts=(--anchored --exclude=_system) ;; system) opts=(_system) ;;
+    *) die 'Режим: all, files или system' ;;
+  esac
+  [[ -n $dest && ! -e $dest && ! -L $dest ]] || die 'Укажите новый каталог восстановления'
+  lock
+  WORK=$(mktemp -d /var/tmp/ddbackup.XXXXXXXX)
+  decrypt "$src" "$key" "$WORK/archive.tar.gz"
+  mkdir -m 700 -- "$dest"
+  tar -xzf "$WORK/archive.tar.gz" --no-same-owner --no-same-permissions -C "$dest" "${opts[@]}"
+  log "Восстановлено ($scope): $dest"
+}
+test_target() {
+  local remote destinations=()
+  case $TARGET in
+    telegram) test_message ;;
+    local) mkdir -p "$DATA/out"; TMP=$(mktemp "$DATA/out/.test.XXXXXXXX"); df -h "$DATA/out" ;;
+    s3) require rclone
+        IFS=, read -ra destinations <<< "$REMOTES"
+        for remote in "${destinations[@]}"; do
+          printf 'S3: %s\n' "$remote"
+          rclone size "$remote"
+        done ;;
+  esac
 }
 usage() {
   title 'Справка'
-  printf '%s\n' '  ddbackup rw                      Remnawave: панель, PostgreSQL, магазин, S3' '  ddbackup rw backup|restore|update|remove' '  ddbackup backup | restore         операции Remnawave'
+  printf '%s\n' '  ddbackup backup                  по настройкам: локально, Telegram или S3' '  ddbackup target                  выбор назначения' '  ddbackup restore [архив.enc новый_каталог [ключ [all|files|system]]]'
   printf '%s\n' '  ddbackup                         интерактивная панель' '  ddbackup setup | edit | status | logs | test' '  ddbackup run [--no-send]         отправить или оставить локально' '  ddbackup timer install|remove|status' '  ddbackup decrypt файл.enc[.part0000] [ключ] [выход.tar.gz]' '  ddbackup install | update | uninstall'
 }
 leave_screen() {
@@ -492,7 +536,7 @@ draw_menu() {
   fi
   local w=$((cols-4)) n=$((rows-19)) h text len
   local dim=${GREEN:+$'\e[90m'} bold=${GREEN:+$'\e[1m'}
-  local names=('Отправка' 'Расписание' 'Telegram' 'Шифрование' 'Диск сервера' 'Прокси')
+  local names=('Копия' 'Расписание' 'Назначение' 'Шифрование' 'Диск сервера' 'Прокси')
   local values=("$last" "$active" "$config" "$encryption" "$disk" "$route")
   (( w <= 62 )) || w=62
   (( n <= 6 )) || n=6
@@ -531,8 +575,8 @@ draw_menu() {
 menu() {
   [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]] || { usage; return; }
   local c f k out action args seq pos=0 dirty=1 server active last config stamp
-  local keys=r123456789ux0 disk encryption route choice
-  local labels=('Remnawave: бэкап и восстановление' 'Отправить в Telegram' 'Сохранить локально' 'Расшифровать архив' 'Что копировать' 'Проверить Telegram' 'Расписание' 'Настройки' 'Статус' 'Журнал' 'Обновить скрипт' 'Удалить ddbackup' 'Выход')
+  local keys=123456789dux0 disk encryption route choice
+  local labels=('Создать резервную копию' 'Восстановить из копии' 'Что копировать' 'Куда сохранять' 'Расписание и хранение' 'Настройки' 'Журнал' 'Проверить назначение' 'Статус' 'Расшифровать архив' 'Обновить скрипт' 'Удалить ddbackup' 'Выход')
   server=$(hostname)
   trap 'leave_screen; cleanup' EXIT
   trap 'dirty=1' WINCH
@@ -544,7 +588,7 @@ menu() {
     disk=$(df -h / | awk 'NR==2 {print $3 " из " $2 " (" $5 ")"}') || disk='нет данных'
     if [[ -f $CONF ]] && (load) 2>/dev/null; then
       read_config
-      config="$CHAT_ID${THREAD_ID:+ · топик $THREAD_ID}"
+      case $TARGET in local) config="Локально: $DATA/out" ;; s3) config="S3: $REMOTES" ;; telegram) config="Telegram: $CHAT_ID${THREAD_ID:+ · топик $THREAD_ID}" ;; esac
       if [[ -s $KEY_FILE ]]; then encryption='AES-256-CBC'; fi
       if [[ $active == активен ]]; then active="ежедневно $BACKUP_TIME $(date +%Z)"; fi
       case $PROXY_MODE in none) route='напрямую' ;; auto) route='автоматически' ;; proxy) route='всегда' ;; esac
@@ -564,7 +608,7 @@ menu() {
         j) pos=$(( (pos+1)%${#labels[@]} )); continue ;;
         '') c=${keys:pos:1} ;;
         q|0) return 0 ;;
-        [1-9uxr]) seq=${keys%%"$c"*}; pos=${#seq} ;;
+        [1-9uxd]) seq=${keys%%"$c"*}; pos=${#seq} ;;
         *) continue ;;
       esac
       break
@@ -572,13 +616,14 @@ menu() {
     printf '\033[H\033[2J\033[?25h'
     title "${labels[pos]}"
     case $c in
-      r) args=(rw) ;;
-      1) args=(run) ;; 2) args=(run --no-send) ;; 7) args=(setup) ;; 4) args=(edit) ;; 5) args=(test) ;;
-      6) pick 'Расписание' 1234 0 "$active" 'Изменить настройки' 'Включить таймер' 'Выключить таймер' 'Состояние таймера'
+      1) pick 'Создать копию' 12 0 "$config" 'По настройкам' 'Только локально'
+         case $choice in 1) args=(run);; 2) args=(run --no-send);; *) continue;; esac ;;
+      2) args=(restore) ;; 3) args=(edit) ;; 4) args=(target) ;; 6) args=(setup) ;; 8) args=(test) ;;
+      5) pick 'Расписание' 1234 0 "$active" 'Изменить настройки' 'Включить таймер' 'Выключить таймер' 'Состояние таймера'
          case $choice in 1) args=(setup);; 2) args=(timer install);; 3) args=(timer remove);; 4) args=(timer status);; *) continue;; esac ;;
-      3) ask f 'Архив или любая часть (Enter: назад)'; [[ -n $f ]] || continue
+      d) ask f 'Архив или любая часть (Enter: назад)'; [[ -n $f ]] || continue
          ask k 'Ключ' "$ETC/key"; ask out 'Выход (Enter: рядом с архивом)'; args=(decrypt "$f" "$k" "$out") ;;
-      8) args=(status) ;; 9) args=(logs) ;;
+      9) args=(status) ;; 7) args=(logs) ;;
       u) yesno 'Заменить установленный скрипт версией из сети?' || continue; args=(update) ;;
       x) yesno 'Удалить команду и таймер, оставив ключ и данные?' || continue; args=(uninstall) ;;
       0|q) return ;; *) echo 'Нет такого пункта'; continue ;;
@@ -602,14 +647,14 @@ esac
 root
 case ${1:-menu} in
   menu) menu ;;
-  rw) shift; remnawave "$@" ;;
-  backup|restore) remnawave "$@" ;;
+  target) setup target ;;
+  restore) shift; restore "$@" ;;
   setup) setup ;;
-  run) shift; run "$@" ;;
+  run|backup) shift; run "$@" ;;
   status) status ;;
   logs) tail -n 40 "$LOG" ;;
-  test) load; test_message ;;
-  edit) lock; "${EDITOR:-nano}" "$PATHS" "$EXCL" ;;
+  test) load; test_target ;;
+  edit) load; lock; "${EDITOR:-nano}" "$PATHS" "$EXCL" ;;
   timer) shift; timer "$@" ;;
   install|update) install_script "$1" ;;
   uninstall) lock; if [[ -f $UNIT.timer || -f $UNIT.service ]]; then timer remove; fi; rm -f "$SELF"; echo "Оставлены $ETC и $DATA" ;;
