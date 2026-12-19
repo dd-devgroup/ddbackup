@@ -163,9 +163,7 @@ setup() {
       3) ask THREAD_ID 'ID топика, например 42 (минус: отключить)' "$THREAD_ID"
          if [[ $THREAD_ID == - ]]; then THREAD_ID=; fi ;;
       4) ask HOST_LABEL 'Метка, например de-01' "$HOST_LABEL" ;;
-      5) pick 'Прокси' 123 "$pm" 'Для Telegram' 'Напрямую' 'Автоматически при сбое' 'Всегда через прокси'
-         case $choice in 0) continue ;; 1) PROXY_MODE=none ;; 2) PROXY_MODE=auto ;; 3) PROXY_MODE=proxy ;; esac
-         if [[ $PROXY_MODE != none ]]; then ask PROXY_URL 'URL, например socks5h://127.0.0.1:1080' "$PROXY_URL" secret; fi ;;
+      5) edit_proxy "$pm" ;;
       6) choose_value RETENTION_DAYS 'Срок хранения, дней' 10 'После 48 ч бот не удалит сообщения. Используйте автоудаление чата.' 1 3 7 14 30 ;;
       7) choose_value CHUNK_MB 'Размер части, МиБ' 32 'От 1 до 47 МиБ' 10 20 30 40 45 47 ;;
       8) ask BOT_TOKEN 'Токен от BotFather (скрыт)' "$BOT_TOKEN" secret ;;
@@ -207,6 +205,45 @@ tg() {
     printf 'proxy = "%s"\n' "$proxy"
   } | curl -q -s --connect-timeout 10 --max-time "${TIMEOUT:-600}" --noproxy '' -K - "$@"
 }
+edit_proxy() {
+  local choice address= candidate= mode proxy= reply rc pause
+  if [[ -n $PROXY_URL ]]; then
+    address=${PROXY_URL#*://}; address=${address##*@}
+    address="${PROXY_URL%%:*}://${address%%[/?#]*}"
+  fi
+  pick 'Прокси' 123 "$1" "Адрес: ${address:-не задан}" 'Напрямую' 'Автоматически при сбое' 'Всегда через прокси'
+  case $choice in 0) return ;; 1) PROXY_MODE=none; return ;; 2) mode=auto ;; 3) mode=proxy ;; esac
+  printf 'Ввод виден, включая пароль. Пример: socks5h://127.0.0.1:1080\n'
+  if [[ -n $address ]]; then printf 'Enter: проверить %s\n' "$address"; fi
+  ask candidate 'URL прокси (0: назад)'
+  [[ $candidate != 0 ]] || return 0
+  proxy=${candidate:-$PROXY_URL}
+  if ! (PROXY_MODE=$mode; PROXY_URL=$proxy; validate); then
+    ask pause 'Настройки не изменены. Enter для возврата'; return
+  fi
+  require curl jq
+  printf 'Проверяю Telegram только через прокси (до 12 с)...\n'
+  if reply=$(TIMEOUT=12 tg getMe); then
+    if jq -e '.ok == true and .result.is_bot == true' <<< "$reply" >/dev/null 2>&1; then
+      printf '%sПрокси работает. Telegram подтвердил токен бота.%s\n' "$GREEN" "$RESET"
+      PROXY_MODE=$mode; PROXY_URL=$proxy
+      ask pause 'Enter для возврата, затем s для сохранения'; return
+    elif jq -e '.error_code == 401 or .error_code == 404' <<< "$reply" >/dev/null 2>&1; then
+      echo 'Telegram доступен через прокси, но отклонил токен бота.'
+    else echo 'Telegram не подтвердил запрос. Проверьте токен и доступ к API.'; fi
+  else
+    rc=$?
+    case $rc in
+      5|6) echo 'Не удалось определить IP по имени хоста.' ;;
+      7) echo 'Нет соединения с прокси. Проверьте адрес и порт.' ;;
+      28) echo 'Время ожидания истекло.' ;;
+      35|60) echo 'Ошибка TLS. Проверьте сертификаты и время сервера.' ;;
+      56|97) echo 'Прокси не установил туннель. Проверьте протокол, логин и пароль.' ;;
+      *) printf 'Ошибка подключения: curl %s.\n' "$rc" ;;
+    esac
+  fi
+  if yesno 'Применить адрес несмотря на ошибку?'; then PROXY_MODE=$mode; PROXY_URL=$proxy; fi
+}
 connect() {
   require curl jq
   proxy=
@@ -220,7 +257,7 @@ connect() {
 test_message() {
   connect
   tg sendMessage "${target[@]}" --form-string "text=ddbackup | $HOST_LABEL | $(date -Is)" | jq -e '.ok == true' >/dev/null || die 'Telegram недоступен. Проверьте сеть, токен, чат и права бота.'
-  log 'Тестовое сообщение доставлено'
+  if [[ -n $proxy ]]; then log 'Тестовое сообщение доставлено через прокси'; else log 'Тестовое сообщение доставлено напрямую'; fi
 }
 prune() {
   local now ts chat ids name id pending reply parts
